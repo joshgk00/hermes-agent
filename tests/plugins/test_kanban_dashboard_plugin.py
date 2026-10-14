@@ -67,7 +67,7 @@ def client(kanban_home):
 # GET /board on an empty DB
 # ---------------------------------------------------------------------------
 
-def test_board_empty(client):
+def test_board_empty(client, kanban_home):
     r = client.get("/api/plugins/kanban/board")
     assert r.status_code == 200
     data = r.json()
@@ -81,7 +81,8 @@ def test_board_empty(client):
     # Assignee lanes union task-holders with profiles on disk, so the
     # implicit `default` profile that the fixture's HERMES_HOME creates is
     # present even on an empty board (no task-holders yet).
-    assert data["assignees"] == ["default"]
+    expected_profiles = {"default"} | {p.name for p in (kanban_home / "profiles").iterdir()}
+    assert set(data["assignees"]) == expected_profiles
     assert data["latest_event_id"] == 0
 
 # ---------------------------------------------------------------------------

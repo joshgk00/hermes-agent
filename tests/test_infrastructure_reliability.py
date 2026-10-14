@@ -1187,7 +1187,8 @@ os.environ["HERMES_SESSION_KEY"] = "infra-test-session"
 from tools import approval as approval_mod
 from tools.terminal_tool import terminal_tool
 
-approval_mod._get_approval_timeout = lambda: 10
+from tools import approval_context
+approval_context._get_approval_timeout = lambda: 10
 key = approval_mod.get_current_session_key()
 
 
@@ -2150,11 +2151,11 @@ def _run_fresh(tmp_path: Path, name: str, script: str) -> dict:
     }
     proc = subprocess.run(
         [sys.executable, str(path)],
+        check=False,
         env=env,
         timeout=180,
         capture_output=True,
         text=True,
-        check=False,
     )
     for line in proc.stdout.splitlines():
         if line.startswith("RESULT"):

@@ -725,6 +725,7 @@ def _review_handoff_task(
 
 
 def _add_profile_identity(tmp_path, monkeypatch, profile):
+    from pathlib import Path
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     home = tmp_path / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))

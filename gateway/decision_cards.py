@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any
-import fcntl
 import json
 import os
 import re
@@ -72,6 +71,7 @@ class DecisionCardStore:
     @contextmanager
     def _exclusive(self):
         """Serialize read-modify-write operations across threads/processes."""
+        import fcntl
         with self._thread_lock:
             with self.lock_path.open("a+") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -324,7 +324,7 @@ class DecisionCardStore:
         if not self.path.exists():
             return {}
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            return json.loads(self.path.read_text(encoding="utf-8-sig"))
         except json.JSONDecodeError:
             return {}
 

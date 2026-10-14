@@ -385,14 +385,16 @@ class GatewayKanbanWatchersMixin:
         for board_meta in boards:
             slug = board_meta.get("slug") or _kb.DEFAULT_BOARD
             try:
-                resolved = str(_kb.kanban_db_path(slug).resolve())
+                with _kb.pin_first_board_resolution():
+                    resolved = str(_kb.kanban_db_path(slug).resolve())
             except Exception:
                 resolved = f"slug:{slug}"
             if resolved in seen_db_paths:
                 continue
             seen_db_paths.add(resolved)
             try:
-                conn = kbc.connect(board=slug)
+                with _kb.pin_first_board_resolution():
+                    conn = kbc.connect(board=slug)
             except Exception as exc:
                 logger.debug(
                     "kanban follow-through: cannot open board %s: %s", slug, exc
@@ -413,7 +415,8 @@ class GatewayKanbanWatchersMixin:
         from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_followthrough as _ft
 
-        conn = kbc.connect(board=board)
+        with _kb.pin_first_board_resolution():
+            conn = kbc.connect(board=board)
         try:
             return _ft.claim_lease(conn, task_id, event_id, owner=owner)
         finally:
@@ -431,7 +434,8 @@ class GatewayKanbanWatchersMixin:
         from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_followthrough as _ft
 
-        conn = kbc.connect(board=board)
+        with _kb.pin_first_board_resolution():
+            conn = kbc.connect(board=board)
         try:
             _ft.release_lease(conn, task_id, event_id, owner=owner)
         finally:
@@ -456,7 +460,8 @@ class GatewayKanbanWatchersMixin:
         from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_followthrough as _ft
 
-        conn = kbc.connect(board=board)
+        with _kb.pin_first_board_resolution():
+            conn = kbc.connect(board=board)
         try:
             _ft.record_wake_attempt(
                 conn, task_id, event_id, ok=ok, error=error,
@@ -468,7 +473,7 @@ class GatewayKanbanWatchersMixin:
 
     def _followthrough_renew(self, board, task_id, event_id, owner):
         from hermes_cli import kanban_db as kb, kanban_followthrough as ft
-        with kbc.connect_closing(board=board) as conn:
+        with kb.pin_first_board_resolution(), kbc.connect_closing(board=board) as conn:
             return ft.renew_lease(conn, task_id, event_id, owner=owner)
 
     async def _run_followthrough_wake(self, item, policy, adapter, owner):

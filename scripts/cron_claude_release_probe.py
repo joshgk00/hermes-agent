@@ -17,7 +17,7 @@ def probe():
                 break
     if not executable:
         raise RuntimeError("claude_executable_missing")
-    proc = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=20, check=False)
+    proc = subprocess.run([executable, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False)
     version = re.search(r"\b(\d+\.\d+\.\d+)\b", proc.stdout)
     if proc.returncode or not version:
         raise RuntimeError("installed_version_unavailable")

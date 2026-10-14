@@ -396,7 +396,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
 
     def _load_poll_mark(self) -> Optional[dict[str, Any]]:
         try:
-            data = json.loads(self._poll_state_path.read_text(encoding="utf-8"))
+            data = json.loads(self._poll_state_path.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict):
                 return None
             rowid = data.get("rowid")

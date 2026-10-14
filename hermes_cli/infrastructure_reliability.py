@@ -244,7 +244,7 @@ def _assert_profile_config_parses() -> None:
     if not exists:
         return
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8-sig") as handle:
             fast_safe_load(handle)
     except Exception as exc:
         raise InfrastructureReliabilityError(

@@ -10,9 +10,13 @@ import hermes_yaml as yaml
 
 sys.path.insert(0, str(Path.cwd()))
 sys.path.insert(1, str(Path.cwd() / "tests"))
+import test_infrastructure_reliability as fixture_module
 from test_infrastructure_reliability import (
-    fx, approvals, _make_task, _prepare, _run, _run_required_probes, OPERATION, OTHER_OPERATION,
+    _make_task, _prepare, _run, _run_required_probes, OPERATION, OTHER_OPERATION,
 )
+
+fx = fixture_module.fx
+approvals = fixture_module.approvals
 from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
 from hermes_cli import infrastructure_reliability as ir
 
