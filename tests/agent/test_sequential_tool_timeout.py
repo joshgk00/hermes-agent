@@ -157,7 +157,10 @@ def test_sequential_tool_timeout_emits_result_and_continues(tmp_path, monkeypatc
     assert time.monotonic() - started < 10.0
     assert dispatched == ["hung", "next"]
     assert [message["tool_call_id"] for message in messages] == ["hung", "next"]
-    assert "timed out after 1.0s" in messages[0]["content"]
+    assert "observation deadline expired" in messages[0]["content"]
+    assert "does not prove that a subprocess stopped" in messages[0]["content"]
+    assert "acceptance check failed" in messages[0]["content"]
+    assert "do not automatically retry or renew" in messages[0]["content"]
     assert messages[0]["effect_disposition"] == "unknown"
     assert messages[1]["content"] == "second result"
     timeout_events = [event for event in terminal_events if event.get("error_type") == "tool_timeout"]

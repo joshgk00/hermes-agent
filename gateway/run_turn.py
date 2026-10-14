@@ -25,7 +25,7 @@ from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from gateway.platform_registry import registered_trait
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, is_quiet_kanban_wake
 from gateway.platforms.helpers import hash_for_log, typing_metadata_for_turn
 from gateway.response_filters import (
     display_kind_for_event, display_metadata_for_event, is_machinery_display_kind, persisted_user_metadata_for_event,
@@ -188,6 +188,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Capture the launch session id so post-run compression publication is identity-guarded
             # (a /new may move session_entry.session_id while the old run is still unwinding).
             _run_start_session_id = session_entry.session_id
+            _run_start_route_incarnation = session_entry.route_incarnation
+            if (getattr(event, "_heartbeat_session_id", None) and source.platform == Platform.MATTERMOST
+                    and self.session_store.route_binding(session_key) != (_run_start_session_id, _run_start_route_incarnation)):
+                return None  # preparation yielded across an explicit route boundary
             _turn_started_monotonic = time.monotonic()
             # Admission/typing is not execution. All routing, authorization and
             # turn preparation gates have passed when the agent runner is entered.
@@ -196,6 +200,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
                 session_id=_run_start_session_id, session_key=session_key,
+                route_incarnation=_run_start_route_incarnation,
                 run_generation=run_generation, event_message_id=self._reply_anchor_for_event(event),
                 inbound_message_id=str(event.message_id) if event.message_id else None,
                 channel_prompt=_turn_channel_prompt, moa_config=getattr(event, "_moa_config", None),
@@ -209,6 +214,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
+                quiet_progress=is_quiet_kanban_wake(event),
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
 
@@ -224,6 +230,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     event.metadata["notification_category"] = agent_result["queued_terminal_notification_category"]
                 if isinstance(agent_result.get("_notification_reply_muted"), bool):
                     event._notification_reply_muted = agent_result["_notification_reply_muted"]
+                if isinstance(agent_result.get("_quiet_kanban_final"), bool):
+                    event._quiet_kanban_final = agent_result["_quiet_kanban_final"]
 
             await self._hmwa_stop_typing_for_turn(event, source)
 
@@ -254,19 +262,54 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             response, session_entry = await self._hmwa_compression_exhaustion_reset(
                 agent_result, response, session_entry, session_key, source, event=event,
             )
-            await self._hmwa_persist_turn_transcript(
+            if session_entry is None:
+                return None
+            if (agent_result.get("compression_exhausted")
+                    and self.session_store.route_binding(session_key) !=
+                    (session_entry.session_id, session_entry.route_incarnation)):
+                return None
+            transcript_persisted = await self._hmwa_persist_turn_transcript(
                 event=event, source=source, session_entry=session_entry, session_key=session_key,
                 agent_result=agent_result, agent_messages=agent_messages, prepared=prepared,
                 response=response, agent_failed_early=agent_failed_early,
                 hidden_reasoning_incomplete=hidden_reasoning_incomplete,
                 is_context_overflow_failure=is_context_overflow_failure,
             )
+            _choice_post = (getattr(event, "metadata", None) or {}).get("_mattermost_recovery_post")
+            _choice_card_store = None
+            if source.platform == Platform.MATTERMOST:
+                from plugins.platforms.mattermost.choice_cards import store_for_home
+                _choice_card_store = store_for_home(self._resolve_profile_home_for_source(source))
+            _has_waiter = (_choice_card_store is not None and not _choice_post
+                           and _choice_card_store.pending_choice_waiter_for_turn(
+                               session_key, _run_start_route_incarnation, event.message_id))
+            if (transcript_persisted and agent_result.get("completed") is True
+                    and not agent_result.get("failed") and not agent_result.get("partial")
+                    and not agent_result.get("interrupted")
+                    and (_choice_post or _has_waiter) and prepared.persistence_owner):
+                # A successful return without a durable final row is not proof that the reply
+                # was consumed. This confirms the final assistant row carries this turn's owner.
+                _rows = await self.async_session_store.load_transcript(session_entry.session_id)
+                _choice_consumed = any(
+                    row.get("role") == "assistant" and
+                    (row.get("display_metadata") or {}).get("gateway_completed_input_owner") ==
+                    prepared.persistence_owner for row in _rows)
+            else:
+                _choice_consumed = False
+            if _choice_consumed and _choice_post and event.message_id:
+                _choice_card_store.acknowledge_choice_answer(_choice_post, event.message_id)
+            elif _choice_consumed and _has_waiter:
+                _choice_card_store.acknowledge_completed_choice_waiters(
+                    session_key, _run_start_session_id, event.message_id,
+                    route_incarnation=_run_start_route_incarnation)
             await self._record_room_silence_decision(
                 session_key, agent_result, _intentional_silence,
                 display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)
             return await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
+                original_route=(_run_start_session_id, _run_start_route_incarnation),
+                origin_owner=prepared.persistence_owner,
             )
 
         except Exception as e:
@@ -555,7 +598,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     @staticmethod
     def _proxy_error_result(text: str) -> dict[str, Any]:
-        return {"final_response": text, "messages": [], "api_calls": 0, "tools": []}
+        return {"final_response": text, "messages": [], "api_calls": 0, "tools": [], "completed": False, "failed": True}
 
     def _proxy_stream_consumer(self, source: SessionSource, event_message_id, _thread_metadata, _run_still_current):
         """Platform stream consumer for the proxy path when streaming is enabled, else ``None``."""
@@ -594,6 +637,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         source: SessionSource, session_id: str, session_key: str | None = None,
         run_generation: Optional[int] = None, event_message_id: Optional[str] = None,
         scheduled_heartbeat: bool = False,
+        quiet_progress: bool = False,
     ) -> dict[str, Any]:
         """Forward the message to a remote Hermes API server instead of running a local AIAgent.
 
@@ -628,6 +672,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return {
                 "final_response": "", "messages": [], "api_calls": 0, "tools": [],
                 "history_offset": len(history), "session_id": session_id, "response_previewed": False,
+                "completed": False, "failed": True,
             }
 
         # OpenAI chat format. The remote keeps continuity via X-Hermes-Session-Id; send the current
@@ -648,13 +693,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         _thread_metadata: Optional[dict[str, Any]] = self._thread_metadata_for_source(source, event_message_id)
         _stream_consumer = (
-            None if scheduled_heartbeat
+            None if (scheduled_heartbeat or quiet_progress)
             else self._proxy_stream_consumer(source, event_message_id, _thread_metadata, _run_still_current)
         )
         stream_task = asyncio.create_task(_stream_consumer.run()) if _stream_consumer else None
 
         _adapter = self._delivery_adapter_for(source)
-        if _adapter and not scheduled_heartbeat:
+        if _adapter and not (scheduled_heartbeat or quiet_progress):
             with suppress(Exception):
                 await _adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
                     _adapter, source.chat_id, event_message_id, _thread_metadata))
@@ -760,6 +805,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             "history_offset": len(history),
             "session_id": session_id,
             "response_previewed": _stream_consumer is not None and bool(full_response),
+            # Text alone is not a completed remote turn; only the terminal SSE frame is.
+            "completed": saw_done, "failed": not saw_done, "partial": not saw_done,
         }
 
     async def _run_agent(
@@ -1702,11 +1749,19 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if _pk:
                 _completed_turns.discard(_pk)
 
-        # Restart the typing indicator; the outer typing task may be stale.
+        # Restart the typing indicator; the outer typing task may be stale. A quiet kanban wake
+        # inherits the human turn's adapter typing task, so pause it instead of re-arming it.
         if _clear_adapter:
-            with suppress(Exception):
-                await _clear_adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
-                    _clear_adapter, source.chat_id, next_message_id, _status_thread_metadata))
+            if pending_event is not None and is_quiet_kanban_wake(pending_event):
+                with suppress(Exception):
+                    _clear_adapter.pause_typing_for_chat(source.chat_id)
+                    await _clear_adapter._stop_typing_quietly(source.chat_id, _status_thread_metadata)
+            else:
+                with suppress(Exception):
+                    with suppress(Exception):
+                        _clear_adapter.resume_typing_for_chat(source.chat_id)
+                    await _clear_adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
+                        _clear_adapter, source.chat_id, next_message_id, _status_thread_metadata))
 
         # Re-baseline the cached agent's message_count snapshot before recursing into the in-band queued
         # (/queue) follow-up turn. The first turn has completed and flushed its own user + assistant rows to
@@ -1738,6 +1793,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     reply_expected=next_reply_expected, persist_user_display_metadata={
                         **display_metadata_for_event(pending_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
+                    quiet_progress=is_quiet_kanban_wake(pending_event) if pending_event is not None else False,
                 )
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
@@ -2016,6 +2072,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
         title_user_message: Optional[str] = None,
+        quiet_progress: bool = False,
+        route_incarnation: Optional[str] = None,
     ) -> dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -2025,6 +2083,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 message=message, context_prompt=context_prompt, history=history, source=source,
                 session_id=session_id, session_key=session_key, run_generation=run_generation,
                 event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat,
+                quiet_progress=quiet_progress,
             )
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.
@@ -2037,19 +2096,18 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from run_agent import AIAgent
 
         disp = await asyncio.to_thread(self._run_agent_display_settings, source)  # auth lock + config I/O; scope rides the copied context
-        if scheduled_heartbeat:
-            # A heartbeat is proactive work: tool chrome, drafts, thinking and periodic
-            # liveness notices would create a user-visible ping before its final result is known.
-            # Keep status callbacks intact for approvals and actionable failures. Interim messages keep the chat's
-            # setting (TurnRunner drops them for a heartbeat): an agent this turn builds takes its mode from it.
+        if scheduled_heartbeat or quiet_progress:
+            # Proactive checks (heartbeat or a quiet kanban wake) must not ping before their final
+            # result is known. Interactive approvals/clarify retain their separate control lane.
             disp = dataclasses.replace(
                 disp, tool_progress_enabled=False, _thinking_enabled=False, _native_slack_task_cards=False,
-                needs_progress_queue=False,
+                needs_progress_queue=False, _live_status_adapter=None,
             )
         turn_ctx, turn_runner, _cleanup_adapter = self._run_agent_build_turn_context(
             disp, AIAgent, message=message, source=source, session_key=session_key,
             run_generation=run_generation, context_prompt=context_prompt, history=history,
             session_id=session_id, _interrupt_depth=_interrupt_depth,
+            route_incarnation=route_incarnation,
             event_message_id=event_message_id, inbound_message_id=inbound_message_id,
             channel_prompt=channel_prompt, moa_config=moa_config,
             title_user_message=title_user_message,
@@ -2059,12 +2117,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             reply_expected=reply_expected,
             persist_user_display_metadata=persist_user_display_metadata, scheduled_heartbeat=scheduled_heartbeat,
             voice_turn=str(getattr(message_type, "value", message_type) or "").lower() == "voice",
+            quiet_progress=quiet_progress,
         )
         _status_thread_metadata = self._run_agent_bind_turn_wiring(
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
-        # Two independent quiet reasons: a muted diagnostic wake (ours) and a scheduled heartbeat.
-        if not (scheduled_heartbeat or turn_ctx.mute_notification_reply):
+        # Quiet progress never mutes the final reply or operational callbacks.
+        if not (scheduled_heartbeat or quiet_progress or turn_ctx.mute_notification_reply):
             self._run_agent_start_streaming_tts(
                 source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
             )
@@ -2081,7 +2140,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Periodic "still working" notifications so the user knows the agent hasn't died.
         _executor_task_holder: list = [None]  # bound once the executor future exists (see below)
         _notify_task = (
-            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source))
+            None if (scheduled_heartbeat or quiet_progress or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source))
             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
         )
 
@@ -2092,6 +2151,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             response = await self._run_agent_await_turn_worker(worker, turn_ctx, _interrupt_detected, interrupt_monitor)
             if isinstance(response, dict):
                 response["_notification_reply_muted"] = turn_ctx.mute_notification_reply
+                response["_quiet_kanban_final"] = quiet_progress
             self._run_agent_evict_on_fallback(turn_ctx)
 
             # Interrupted OR queued message (/queue)?

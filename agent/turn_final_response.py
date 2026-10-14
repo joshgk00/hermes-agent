@@ -440,6 +440,10 @@ def finish_text_response(
             final_msg["content"] = final_response
     publish_held_final_row(agent, final_msg, final_response, _joined)
 
+    if owner := getattr(agent, "_gateway_input_owner", None):
+        final_msg["display_metadata"] = {
+            **(final_msg.get("display_metadata") or {}), "gateway_completed_input_owner": owner,
+        }
     append_message(messages, final_msg)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps
     # _persist_session idempotent). Failure must NOT abort the turn: finalize retries.

@@ -593,13 +593,22 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
 # Status verb dispatch shared by PATCH /tasks/{id} and POST /tasks/bulk: (conn, task_id,
 # payload) -> ok. ``review`` uses request_review (never a block, so it can't trip unblock-loop
 # detection) and ``done`` pass ``force=True``: a dashboard action is a human override of a live worker claim.
+def _request_review_status(conn, task_id: str, payload) -> bool:
+    result: Any = kanban_db.request_review(
+        conn, task_id, summary=payload.summary, metadata=payload.metadata,
+        reviewer=(payload.assignee or None), force=True, with_reason=True,
+    )
+    ok, reason = result
+    if not ok and reason and reason != "parent dependencies are not satisfied":
+        raise _conflict(reason)
+    return ok
+
 _STATUS_HANDLERS: dict[str, Any] = {
     "done": lambda conn, tid, p: kanban_db.complete_task(
         conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
     "blocked": lambda conn, tid, p: kanban_db.block_task(conn, tid, reason=getattr(p, "block_reason", None)),
     "scheduled": lambda conn, tid, p: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
-    "review": lambda conn, tid, p: kanban_db.request_review(
-        conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
+    "review": _request_review_status,
     "ready": lambda conn, tid, p: _drag_to(conn, tid, "ready"),
     "todo": lambda conn, tid, p: _drag_to(conn, tid, "todo"),
     "triage": lambda conn, tid, p: _drag_to(conn, tid, "triage")}
@@ -646,8 +655,7 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     else:
         with _map_errors(400, _StatusRejected, ValueError):
             ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
-        if s == "review" and ok and review_assignee_deferred and not payload.assignee:
-            ok = kanban_db.assign_task(conn, task_id, None)
+
     if ok:
         return
     blockers = _parents_blocking_ready(conn, task_id) if s == "ready" else []

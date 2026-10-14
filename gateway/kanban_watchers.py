@@ -24,12 +24,17 @@ from gateway.kanban_watchers_common import (
     _to_thread_process_service,
     logger,
 )
-from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+from gateway.kanban_watchers_notifier import (
+    _KanbanNotification,
+    _notifier_collect,
+    _wake_scope_id,
+)
 from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
     _log_spawn_results,
     _resolve_dispatcher_settings,
 )
+from hermes_cli import kanban_db_connect as kbc
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
@@ -37,8 +42,214 @@ _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
 
 
+def render_infra_approval_card(
+    request: dict, *, board: Optional[str], task: Any
+) -> str:
+    """Render one exact, single-action infrastructure approval request."""
+    title = (getattr(task, "title", None) or request.get("owner_task_id") or "")[:120]
+    board_tag = f"[{board}] " if board else ""
+    remaining = max(0, int(request.get("expires_at") or 0) - int(time.time()))
+    lines = [
+        f"🔐 {board_tag}Kanban {request.get('owner_task_id')} needs your approval — {title}",
+        f"route: {request.get('route')} → {request.get('target')} ({request.get('target_context')})",
+        f"intent: {request.get('intent')}",
+    ]
+    if request.get("operation"):
+        lines.append(f"operation: {request['operation']}")
+    lines.extend([
+        f"candidate: {request.get('candidate')}",
+        f"command: {request.get('command_display')}",
+        f"attempt {request.get('attempt_number')} of {request.get('max_attempts')}"
+        f" · scope: once · expires in {remaining // 60}m",
+        "",
+        f"Approve: /approve once {request.get('request_id')}",
+        f"Deny:    /deny {request.get('request_id')}",
+    ])
+    return "\n".join(lines)
+
+
+def render_followthrough_wake(
+    *, task_id: str, kind: str, event_id: int, attempt: int
+) -> str:
+    """Render one ``kanban.follow_through`` wake as a chat message.
+
+    Carries the exact command to close the obligation out — this wake is
+    the whole delivery, so the reply text has to be self-sufficient the
+    same way ``render_infra_approval_card`` is for an approval request.
+    """
+    return (
+        f"🧭 Internal Kanban follow-through for {task_id}: {kind} "
+        f"event {event_id} (delivery attempt {attempt}). Inspect its latest "
+        "receipt, act or reassign within your current authority, then "
+        "close this out:\n"
+        f"  hermes kanban followthrough-ack {task_id} --event {event_id} "
+        "--evidence <what you checked> "
+        "[--next-action-owner <who> --next-action <what> | --complete | "
+        "--escalate <note>]\n"
+        "Response contract: duplicate/superseded events, unchanged healthy "
+        "checks, and internal acknowledgement/bookkeeping require exactly "
+        "[SILENT]. For a material phase change, human decision, blocker, SLA "
+        "violation, or completion, return one concise final update as the sole "
+        "public message; do not separately send/post to this destination."
+    )
+
+
 class GatewayKanbanWatchersMixin:
     """Kanban watcher / notifier / dispatcher loops for GatewayRunner."""
+
+    def _infra_collect_approval_cards(
+        self, notifier_profiles: set, include_unowned: bool, active_platforms: set,
+    ) -> list[dict]:
+        from hermes_cli import infrastructure_reliability as ir
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect, kanban_db_notify
+
+        due = []
+        seen = set()
+        for meta in kb.list_boards(include_archived=False):
+            board = meta.get("slug") or kb.DEFAULT_BOARD
+            path = str(kb.kanban_db_path(board).resolve())
+            if path in seen:
+                continue
+            seen.add(path)
+            if kanban_db_notify.count_notify_subs(
+                board=board,
+                notifier_profiles=notifier_profiles,
+                include_unowned=include_unowned,
+            ) == 0:
+                continue
+            with kanban_db_connect.connect_closing(board=board) as conn:
+                for sub in kanban_db_notify.list_notify_subs(
+                    conn,
+                    notifier_profiles=notifier_profiles,
+                    include_unowned=include_unowned,
+                ):
+                    platform = (sub.get("platform") or "").lower()
+                    if platform not in active_platforms:
+                        continue
+                    if conn.execute(
+                        "SELECT 1 FROM task_events WHERE task_id=? AND kind=? LIMIT 1",
+                        (sub["task_id"], ir.EVENT_APPROVAL_REQUESTED),
+                    ).fetchone() is None:
+                        continue
+                    for request in ir.pending_approval_requests(conn, sub["task_id"]):
+                        wanted = request.get("subscription") or {}
+                        if (
+                            wanted.get("platform") != platform
+                            or wanted.get("chat_id") != str(sub.get("chat_id") or "")
+                            or (wanted.get("thread_id") or "") != str(sub.get("thread_id") or "")
+                            or (wanted.get("notifier_profile") or "")
+                            != str(sub.get("notifier_profile") or "")
+                            or not ir.delivery_is_due(request)
+                        ):
+                            continue
+                        due.append({
+                            "board": board,
+                            "sub": dict(sub),
+                            "request": request,
+                            "task": kb.get_task(conn, sub["task_id"]),
+                        })
+        return due
+
+    def _infra_record_delivery(
+        self, board, task_id: str, request_id: str, ok: bool,
+        destination: str = "", error: str = "",
+    ) -> None:
+        from hermes_cli import infrastructure_reliability as ir
+        from hermes_cli import kanban_db_connect
+
+        with kanban_db_connect.connect_closing(board=board) as conn:
+            ir.record_delivery_attempt(
+                conn, task_id, request_id, ok=ok,
+                destination=destination, error=error,
+            )
+
+    def _infra_reconcile_approval_state(self) -> int:
+        from hermes_cli import infrastructure_reliability as ir
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect, kanban_db_notify
+
+        changed = 0
+        seen = set()
+        for meta in kb.list_boards(include_archived=False):
+            board = meta.get("slug") or kb.DEFAULT_BOARD
+            path = str(kb.kanban_db_path(board).resolve())
+            if path in seen:
+                continue
+            seen.add(path)
+            if kanban_db_notify.count_notify_subs(board=board) == 0:
+                continue
+            with kanban_db_connect.connect_closing(board=board) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT task_id FROM task_events WHERE kind=?",
+                    (ir.EVENT_APPROVAL_REQUESTED,),
+                ).fetchall()
+                for row in rows:
+                    task_id = str(row["task_id"])
+                    for request in ir.approval_requests(conn, task_id):
+                        resume = request.get("resume") or {}
+                        if resume.get("kind") == ir.EVENT_APPROVAL_RESUMED:
+                            continue
+                        if (request.get("decision") or {}).get("approved"):
+                            resumed, _ = ir.resume_after_decision(conn, task_id, request["request_id"])
+                            changed += int(resumed)
+                        elif request.get("expired") and not request.get("decision"):
+                            released, _ = ir.resume_after_expiry(conn, task_id, request["request_id"])
+                            changed += int(released)
+        return changed
+
+    async def _kanban_approval_delivery_tick(self) -> int:
+        from gateway.config import Platform
+
+        await _to_thread_process_service(self._infra_reconcile_approval_state)
+        profile = getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name()
+        profiles = {profile, *getattr(self, "_profile_adapters", {}).keys()}
+        platforms = {
+            getattr(p, "value", str(p)).lower() for p in self.adapters
+        }
+        for mapping in getattr(self, "_profile_adapters", {}).values():
+            platforms.update(getattr(p, "value", str(p)).lower() for p in mapping)
+        due = await _to_thread_process_service(
+            self._infra_collect_approval_cards,
+            profiles,
+            self._owns_kanban_dispatcher_lock(),
+            platforms,
+        )
+        sent = 0
+        for item in due:
+            sub, request = item["sub"], item["request"]
+            destination = f"{sub.get('platform')}/{sub.get('chat_id')}"
+            adapter = self._authorization_adapter(
+                Platform((sub.get("platform") or "").lower()),
+                sub.get("notifier_profile") or None,
+            )
+            metadata = dict(sub.get("delivery_metadata") or {})
+            if sub.get("thread_id"):
+                metadata.setdefault("thread_id", sub["thread_id"])
+            metadata.update(
+                infrastructure_approval_request=True,
+                approval_request_id=request["request_id"],
+            )
+            ok, error = False, ""
+            try:
+                if adapter is None:
+                    raise RuntimeError("no connected adapter owns this subscription's destination")
+                result = await adapter.send(
+                    sub["chat_id"],
+                    render_infra_approval_card(request, board=item["board"], task=item["task"]),
+                    metadata=metadata,
+                )
+                if getattr(result, "success", True) is False:
+                    raise RuntimeError(getattr(result, "error", None) or "adapter send failed")
+                ok, sent = True, sent + 1
+            except Exception as exc:
+                error = str(exc)
+            await _to_thread_process_service(
+                self._infra_record_delivery,
+                item["board"], sub["task_id"], request["request_id"],
+                ok, destination, error,
+            )
+        return sent
 
     def _owns_kanban_dispatcher_lock(self) -> bool:
         return getattr(self, "_kanban_dispatcher_lock_handle", None) is not None
@@ -116,6 +327,14 @@ class GatewayKanbanWatchersMixin:
                     await _KanbanNotification(
                         self, d, platform_cls=_Platform, sub_fail_counts=sub_fail_counts,
                     ).deliver()
+                try:
+                    await self._kanban_approval_delivery_tick()
+                except Exception as _infra_exc:
+                    logger.warning("infra approval delivery tick failed: %s", _infra_exc)
+                try:
+                    await self._kanban_followthrough_tick()
+                except Exception as _ft_exc:
+                    logger.warning("kanban follow-through tick failed: %s", _ft_exc)
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
             await self._sleep_between_ticks(interval)
@@ -138,6 +357,233 @@ class GatewayKanbanWatchersMixin:
                 )
             finally:
                 conn.close()
+
+    # ------------------------------------------------------------------
+    # kanban.follow_through: chief-owned wake obligations.
+    #
+    # Same shape as the infra-approval leg above — durable state re-derived
+    # from the board on every tick, independent of the passive-notify
+    # cursor — but for a plainer problem: a governed task's terminal event
+    # must wake the chief, that wake must retry with backoff if it fails,
+    # and a wake that DID succeed must not be mistaken for the chief having
+    # acted (only an explicit ``followthrough-ack`` closes the obligation).
+    # Entirely opt-in: ``kanban.follow_through.enabled`` defaults False, and
+    # ``_followthrough_collect_due`` is a no-op whenever it is.
+    # ------------------------------------------------------------------
+
+    def _followthrough_collect_due(self, policy: Any) -> list[dict]:
+        """Sync helper: every due obligation across every board."""
+        from hermes_cli import kanban_db as _kb
+        from hermes_cli import kanban_followthrough as _ft
+
+        due: list[dict] = []
+        try:
+            boards = _kb.list_boards(include_archived=False)
+        except Exception:
+            boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+        seen_db_paths: set[str] = set()
+        for board_meta in boards:
+            slug = board_meta.get("slug") or _kb.DEFAULT_BOARD
+            try:
+                resolved = str(_kb.kanban_db_path(slug).resolve())
+            except Exception:
+                resolved = f"slug:{slug}"
+            if resolved in seen_db_paths:
+                continue
+            seen_db_paths.add(resolved)
+            try:
+                conn = kbc.connect(board=slug)
+            except Exception as exc:
+                logger.debug(
+                    "kanban follow-through: cannot open board %s: %s", slug, exc
+                )
+                continue
+            try:
+                for item in _ft.due_across_board(conn, policy):
+                    item["board"] = slug
+                    due.append(item)
+            finally:
+                conn.close()
+        return due
+
+    def _followthrough_claim(
+        self, board: Optional[str], task_id: str, event_id: int, owner: str
+    ) -> bool:
+        """Sync helper: atomically claim the wake-attempt lease."""
+        from hermes_cli import kanban_db as _kb
+        from hermes_cli import kanban_followthrough as _ft
+
+        conn = kbc.connect(board=board)
+        try:
+            return _ft.claim_lease(conn, task_id, event_id, owner=owner)
+        finally:
+            conn.close()
+
+    def _followthrough_release(
+        self, board: Optional[str], task_id: str, event_id: int, owner: str
+    ) -> None:
+        """Sync helper: release the wake-attempt lease after one attempt.
+
+        Owner-conditional (see ``kanban_followthrough.release_lease``): if
+        this attempt ran long enough that another process already reclaimed
+        an expired lease, this call must not delete THAT claim.
+        """
+        from hermes_cli import kanban_db as _kb
+        from hermes_cli import kanban_followthrough as _ft
+
+        conn = kbc.connect(board=board)
+        try:
+            _ft.release_lease(conn, task_id, event_id, owner=owner)
+        finally:
+            conn.close()
+
+    def _followthrough_record_attempt(
+        self,
+        board: Optional[str],
+        task_id: str,
+        event_id: int,
+        ok: bool,
+        error: str,
+        max_attempts: int,
+        accepted_quiet_grace_seconds: int,
+    ) -> None:
+        """Sync helper: durably record one wake attempt's outcome.
+
+        Recorded regardless of outcome — a successful attempt does NOT
+        close the obligation (a wake accepted/queued is not proof the
+        chief acted); only ``followthrough-ack`` does that.
+        """
+        from hermes_cli import kanban_db as _kb
+        from hermes_cli import kanban_followthrough as _ft
+
+        conn = kbc.connect(board=board)
+        try:
+            _ft.record_wake_attempt(
+                conn, task_id, event_id, ok=ok, error=error,
+                max_attempts=max_attempts,
+                accepted_quiet_grace_seconds=accepted_quiet_grace_seconds,
+            )
+        finally:
+            conn.close()
+
+    def _followthrough_renew(self, board, task_id, event_id, owner):
+        from hermes_cli import kanban_db as kb, kanban_followthrough as ft
+        with kbc.connect_closing(board=board) as conn:
+            return ft.renew_lease(conn, task_id, event_id, owner=owner)
+
+    async def _run_followthrough_wake(self, item, policy, adapter, owner):
+        from gateway.config import Platform
+        from gateway.session import SessionSource
+        from gateway.wake import deliver_wake
+        from hermes_cli import kanban_followthrough as ft
+        board, tid, eid = item["board"], item["task_id"], item["event_id"]
+        origin = item["origin"]
+        stop = asyncio.Event()
+
+        async def renew():
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=ft.LEASE_RENEW_SECONDS)
+                except TimeoutError:
+                    try:
+                        kept = await _to_thread_process_service(
+                            self._followthrough_renew, board, tid, eid, owner)
+                        if not kept:
+                            logger.error("follow-through lease lost for %s event %s", tid, eid)
+                            return
+                    except Exception:
+                        logger.exception("follow-through lease renewal failed for %s", tid)
+
+        heartbeat = asyncio.create_task(renew())
+        cancelled = False
+        ok, error = False, ""
+        try:
+            source = SessionSource(
+                platform=Platform(origin["platform"]), chat_id=origin["chat_id"],
+                chat_type=origin.get("chat_type") or "dm",
+                thread_id=origin.get("thread_id") or None,
+                user_id=origin.get("user_id"), user_id_alt=origin.get("user_id_alt"),
+                profile=origin["notifier_profile"], scope_id=_wake_scope_id(adapter, origin),
+            )
+            text = render_followthrough_wake(task_id=tid, kind=item["kind"],
+                                            event_id=eid, attempt=item["attempts"] + 1)
+            text += (f"\nBoard: {board}. Use --board {board} on Kanban commands. "
+                     "Check followthrough-list first; if this event was already handled or "
+                     "superseded, take no duplicate action and return exactly [SILENT]. "
+                     "For unfinished work "
+                     "record --next-action-owner and --next-check-at (Unix seconds).")
+            quiet_prompt = (
+                "This is an internal Kanban follow-through wake. Return exactly [SILENT] "
+                "for duplicate/superseded events or routine internal bookkeeping. "
+                "For a substantive blocker, decision request, or completion, return "
+                "one concise final update as the sole public message; do not separately "
+                "send/post to this destination."
+            )
+            if not getattr(adapter, "supports_async_delivery", True):
+                text += "\n\n" + quiet_prompt
+            await deliver_wake(adapter, text=text, source=source, wake_kind="kanban")
+            ok = True
+        except asyncio.CancelledError:
+            # Shutdown does not prove the turn stopped. Retain the lease until expiry.
+            cancelled = True
+            raise
+        except Exception as exc:
+            error = str(exc)[:300]
+            logger.warning("follow-through delivery failed for %s: %s", tid, error)
+        finally:
+            stop.set()
+            await heartbeat
+            if not cancelled:
+                try:
+                    await _to_thread_process_service(self._followthrough_record_attempt,
+                        board, tid, eid, ok, error, policy.max_wake_attempts,
+                        getattr(policy, "accepted_wake_quiet_grace_seconds", 600))
+                finally:
+                    await _to_thread_process_service(self._followthrough_release,
+                        board, tid, eid, owner)
+
+    async def _kanban_followthrough_tick(self) -> int:
+        """Start bounded concurrent wakes without blocking passive notifications.
+
+        Transport is at-least-once. A lease avoids normal overlapping attempts;
+        receipts and existing consumed-once operation approvals govern actual work.
+        """
+        from gateway.config import Platform
+        from gateway.wake import adapter_supports_push
+        from hermes_cli import kanban_followthrough as ft
+        from uuid import uuid4
+        policy = ft.load_policy()
+        if not policy.enabled:
+            return 0
+        inflight = getattr(self, "_followthrough_inflight", None)
+        if inflight is None:
+            inflight = self._followthrough_inflight = {}
+        for key, job in list(inflight.items()):
+            if job.done():
+                if not job.cancelled() and job.exception():
+                    logger.error("follow-through background delivery failed: %s", job.exception())
+                del inflight[key]
+        due = await asyncio.to_thread(self._followthrough_collect_due, policy)
+        started = 0
+        for item in due:
+            key = (item["board"], item["task_id"])
+            if key in inflight or len(inflight) >= ft.MAX_INFLIGHT_WAKES:
+                continue
+            origin = item["origin"]
+            profile = origin.get("notifier_profile")
+            current = getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name()
+            if profile != current and profile not in getattr(self, "_profile_adapters", {}):
+                continue  # Another profile must not consume this owner's retry budget.
+            adapter = self._authorization_adapter(Platform(origin["platform"]), profile)
+            if adapter is None or not adapter_supports_push(adapter):
+                continue
+            owner = f"{current}:{os.getpid()}:{uuid4().hex}"
+            if not await _to_thread_process_service(self._followthrough_claim,
+                    item["board"], item["task_id"], item["event_id"], owner):
+                continue
+            inflight[key] = asyncio.create_task(self._run_followthrough_wake(item, policy, adapter, owner))
+            started += 1
+        return started
 
     def _kanban_advance(self, sub: dict, cursor: int, board: Optional[str] = None) -> None:
         self._kanban_sub_op(board, "advance_notify_cursor", sub, new_cursor=cursor)

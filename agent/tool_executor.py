@@ -775,6 +775,7 @@ def _run_agent_tool_execution_middleware(
     begin_execution=None,
     authorization_gate: _ConcurrentToolAuthorizationGate | None = None,
     emit_tool_start: bool = True,
+    outer_deadline_s: float | None = None,
 ) -> _ManagedToolResult:
     """Run Relay rewrites before Hermes policy and dispatch exactly once."""
     from agent import relay_tools
@@ -799,6 +800,28 @@ def _run_agent_tool_execution_middleware(
     dispatch_lock = threading.Lock()
 
     def _authorized_dispatch(final_args: dict[str, Any]) -> Any:
+        if function_name == "terminal":
+            from tools.terminal_tool import terminal_prelaunch_block
+            prelaunch_block = terminal_prelaunch_block(final_args, outer_deadline_s=outer_deadline_s)
+            if prelaunch_block is not None:
+                with dispatch_lock:
+                    if state.dispatched:
+                        raise RuntimeError("Hermes tool execution callback invoked more than once")
+                    state.dispatched = True
+                    state.blocked = True
+                    state.args = final_args
+                if begin_execution is not None:
+                    begin_execution(None)
+                result = json.dumps(prelaunch_block, ensure_ascii=False)
+                _emit_terminal_post_tool_call(
+                    agent, function_name=function_name, function_args=final_args,
+                    result=result, effective_task_id=effective_task_id,
+                    tool_call_id=tool_call_id, status="blocked",
+                    error_type="tool_deadline_prelaunch_block",
+                    error_message=str(prelaunch_block.get("error") or ""),
+                    middleware_trace=list(state.middleware_trace),
+                )
+                return result
         with dispatch_lock:
             if state.dispatched:
                 raise RuntimeError("Hermes tool execution callback invoked more than once")
@@ -862,6 +885,25 @@ def _resolve_sequential_tool_timeout() -> float | None:
     from agent.deadline import resolve_timeout
 
     return resolve_timeout("tools.sequential_call", default=_resolve_concurrent_tool_timeout())
+
+
+def _observation_timeout_message(
+    function_name: str, function_args: dict[str, Any], timeout_s: float | None
+) -> str:
+    """Describe observer expiry without inventing subprocess termination."""
+    suffix = f"{timeout_s:.1f}s" if timeout_s is not None else "the configured timeout"
+    recovery = (
+        "The operation outcome is interrupted/unknown: this observation timeout does not prove "
+        "that a subprocess stopped or that its acceptance check failed. Inspect any known "
+        "process/session/run identity and persisted artifacts before relaunching. Preserve attempt "
+        "counts, and do not automatically retry or renew a one-attempt approval."
+    )
+    if function_name == "terminal":
+        from tools.terminal_tool import _ringer_run_manifest
+        manifest = _ringer_run_manifest(str(function_args.get("command") or ""))
+        if manifest:
+            recovery += f" For this Ringer invocation, inspect persisted run state for manifest {manifest!r}."
+    return f"Tool observation deadline expired for '{function_name}' after {suffix}. {recovery}"
 
 
 # Tools whose call blocks on a long-running operation that supervises its own liveness: no generic
@@ -937,10 +979,11 @@ def _run_sequential_tool_execution_middleware(
     ref = _ToolCallRef(function_name, function_args, effective_task_id, tool_call_id, middleware_trace)
     kwargs = dict(
         ref.middleware_kwargs(), execute=execute, scope_block=scope_block,
-        display_index=display_index, emit_tool_start=emit_tool_start,
+        display_index=display_index, emit_tool_start=emit_tool_start, outer_deadline_s=timeout_s,
     )
     from agent.terminal_approval_batch import take_prepared_call
     prepared = take_prepared_call(tool_call_id)
+    worker_tid: list[int]
     if prepared is not None:
         authorization_gate = prepared.batch.authorization_gate
         executor = prepared.batch.executor
@@ -955,7 +998,7 @@ def _run_sequential_tool_execution_middleware(
 
     if prepared is None:
         authorization_gate = _ConcurrentToolAuthorizationGate()
-        worker_tid: list[int] = []
+        worker_tid = []
 
     def _run() -> _ManagedToolResult:
         with _registered_tool_worker(agent) as tid:
@@ -993,7 +1036,7 @@ def _run_sequential_tool_execution_middleware(
             )
         else:
             assert timeout_s is not None  # only reachable when a deadline exists
-            message = f"Error executing tool '{function_name}': timed out after {timeout_s:.1f}s"
+            message = _observation_timeout_message(function_name, function_args, timeout_s)
             logger.warning("sequential tool %s timed out after %.1fs", function_name, timeout_s)
             result_cls, outcome = _ToolTimeoutResult, dict(
                 duration_ms=int(timeout_s * 1000), status="timeout", error_type="tool_timeout", error_message=message,

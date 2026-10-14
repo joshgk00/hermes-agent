@@ -21,6 +21,7 @@ from typing import Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_db_graph import triage_intake_eligible
 
 from utils import env_int
 
@@ -127,10 +128,13 @@ def _load_triage_task(task_id: str) -> tuple[Optional[kb.Task], str]:
     """``(task, "")`` when the task exists and is in triage, else ``(None, reason)``."""
     with kbc.connect_closing() as conn:
         task = kb.get_task(conn, task_id)
+        eligible = triage_intake_eligible(conn, task_id)
     if task is None:
         return None, "unknown task id"
     if task.status != "triage":
         return None, f"task is not in triage (status={task.status!r})"
+    if not eligible:
+        return None, "existing work requires reconciliation on the same card, not new intake"
     return task, ""
 
 
@@ -238,4 +242,4 @@ def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
     """Task ids in the triage column; ``tenant`` narrows the sweep."""
     with kbc.connect_closing() as conn:
         tasks = kb.list_tasks(conn, status="triage", tenant=tenant, include_archived=False)
-    return [t.id for t in tasks]
+        return [t.id for t in tasks if triage_intake_eligible(conn, t.id)]

@@ -206,12 +206,12 @@ def _profile_author() -> str:
 
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
-    "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
+    "init", "create", "swarm", "prepare", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
-    "gc",
+    "gc", "accept-local-artifact", "followthrough-ack",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -317,6 +317,26 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
                       f"Heartbeat recorded for {args.task_id}")
 
 
+def _cmd_prepare(args: argparse.Namespace) -> int:
+    from hermes_cli import infrastructure_reliability as infra
+
+    with kbc.connect_closing() as conn:
+        plan = infra.prepare_action(
+            conn,
+            args.task_id,
+            route=args.route,
+            target=args.target,
+            candidate=args.candidate,
+            intent=args.intent,
+            target_context=args.target_context,
+            mode=args.mode,
+            operation=args.operation,
+            expected_run_id=_worker_run_id_for(args.task_id),
+        )
+    print(json.dumps(plan, sort_keys=True))
+    return 0
+
+
 def _cmd_assignees(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         data = kb.known_assignees(conn)
@@ -361,7 +381,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
     with kbc.connect_closing() as conn:
-        task_id = kb.create_task(
+        from hermes_cli import kanban_followthrough as _ft
+
+        task_id = _ft.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
             created_by=args.created_by or _profile_author(),
             workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
@@ -1346,9 +1368,18 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
                              ("task_id", "ok", "reason", "fanout", "child_ids", "new_title"), _decompose_ok_line)
 
 
+from hermes_cli.kanban_local_artifact import command as _cmd_accept_local_artifact
+from hermes_cli.kanban_followthrough_cli import (
+    list_command as _cmd_followthrough_list, ack_command as _cmd_followthrough_ack,
+)
+
+
 _HANDLERS = {
+    "followthrough-list": _cmd_followthrough_list,
+    "followthrough-ack": _cmd_followthrough_ack,
+    "accept-local-artifact": _cmd_accept_local_artifact,
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
-    "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
+    "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "prepare": _cmd_prepare,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,

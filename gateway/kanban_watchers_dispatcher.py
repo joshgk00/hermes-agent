@@ -46,6 +46,8 @@ class _DispatcherSettings:
     reconcile_orphans: bool
     default_assignee: Optional[str]
     max_in_progress_per_profile: Optional[int]
+    runtime_progress_grace_seconds: int
+    runtime_hard_ceiling_multiplier: float
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -106,6 +108,19 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         logger.info("kanban dispatcher: default_assignee=%r (unassigned ready tasks "
                     "will route to this profile)", default_assignee)
 
+    try:
+        runtime_progress_grace_seconds = max(0, min(int(
+            kanban_cfg.get("runtime_progress_grace_seconds", 0) or 0
+        ), 86400))
+    except (TypeError, ValueError):
+        runtime_progress_grace_seconds = 0
+    try:
+        runtime_hard_ceiling_multiplier = max(1.0, min(float(
+            kanban_cfg.get("runtime_hard_ceiling_multiplier", 1.0) or 1.0
+        ), 10.0))
+    except (TypeError, ValueError):
+        runtime_hard_ceiling_multiplier = 1.0
+
     return _DispatcherSettings(
         interval=interval,
         max_spawn=max_spawn,
@@ -119,6 +134,8 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
         max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        runtime_progress_grace_seconds=runtime_progress_grace_seconds,
+        runtime_hard_ceiling_multiplier=runtime_hard_ceiling_multiplier,
     )
 
 

@@ -350,15 +350,31 @@ class _BoundedOutputCollector:
         with self._lock:
             return self._scrubber.held_back() + self._trail if self._scrubber is not None else ""
 
+class _DiscardOutputCollector:
+    """Protected receiver output never reaches retention, disk spills, hooks or logs."""
+    def __init__(self):
+        self.total_chars = 0
+
+    def append(self, text):
+        self.total_chars += len(text)
+
+    def render(self, *, suffix=""):
+        return ""
+
+    def close_spill(self):
+        return None
+
 
 def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "", *,
-                          trailing_markers: tuple[str, ...] = (), watch: RawTextWatch | None = None) -> _BoundedOutputCollector:
+                          trailing_markers: tuple[str, ...] = (), watch: RawTextWatch | None = None):
     """Build the collector for one ``_wait_for_process`` call. ``bounded_capture`` (foreground
     terminal path only) caps retention at ``tool_output.max_bytes`` and tees overflow to a
     spill file under ``$HERMES_HOME/cache/terminal-output`` (created only on actual overflow;
     spills older than 7 days are pruned opportunistically). Otherwise the collector is
     effectively unbounded so internal consumers keep full-fidelity output. *trailing_markers* and
     *watch* matter only to the bounded (masking) collector: see ``_BoundedOutputCollector``."""
+    if getattr(proc, "_hermes_protected_output", False):
+        return _DiscardOutputCollector()
     if not bounded_capture:
         return _BoundedOutputCollector(_UNBOUNDED_CAPTURE_CHARS, control_marker=control_marker)
     scrubber = ExactValueStreamScrubber()  # bound to this profile here, not on the drain thread
@@ -389,6 +405,8 @@ def _finalize_wait_result(collector: _BoundedOutputCollector, rendered: str, ret
         result["raw_signals"] = sorted(collector.seen)
     if collector.control_lines:
         result["control_lines"] = dict(collector.control_lines)
+    if isinstance(collector, _DiscardOutputCollector):
+        result["output_withheld"] = collector.total_chars > 0
     spill = collector.close_spill()
     if spill:
         result["output_total_chars"] = collector.total_chars

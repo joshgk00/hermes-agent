@@ -62,11 +62,17 @@ def _record_kanban_budget_exhausted(
         from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_db_connect as _kbc
         from hermes_cli import kanban_db_dispatch as _kbd
+        # A completed implementer may still be finalizing after review starts.
+        # Never charge its exhausted budget to the task's newer current run.
+        raw_run_id = os.environ.get("HERMES_KANBAN_RUN_ID", "")
+        if not raw_run_id.isdigit():
+            return
         _conn = _kbc.connect()
         try:
             _kbd._record_task_failure(
                 _conn,
                 kanban_task,
+                expected_run_id=int(raw_run_id),
                 error=(
                     f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
                     "task could not complete within the allowed iterations"

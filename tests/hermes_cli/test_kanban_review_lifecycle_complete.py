@@ -23,7 +23,15 @@ from hermes_cli import kanban_diagnostics as kd
 
 
 @pytest.fixture
-def conn(tmp_path: Path):
+def conn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for profile in ("builder", "planner", "release", "reviewer"):
+        profile_home = home / "profiles" / profile
+        profile_home.mkdir(parents=True)
+        (profile_home / "profile.yaml").write_text("{}\n", encoding="utf-8")
     db = kbc.connect(tmp_path / "kanban.db")
     try:
         yield db
@@ -152,7 +160,7 @@ def test_same_card_review_supports_changes_and_approval_without_block_loop(conn)
 
 
 @pytest.mark.parametrize("bad_payload", [None, "{not-json", "{}"])
-def test_rereview_requires_explicit_reviewer_when_provenance_is_invalid(
+def test_rereview_falls_back_to_implementer_when_provenance_is_invalid(
     conn,
     bad_payload: str | None,
 ) -> None:
@@ -181,28 +189,139 @@ def test_rereview_requires_explicit_reviewer_when_provenance_is_invalid(
 
     implementation = kb.claim_task(conn, task_id, claimer="builder:retry")
     assert implementation is not None
-    assert not kb.request_review(
-        conn,
-        task_id,
-        summary="Corrected implementation.",
-        expected_run_id=implementation.current_run_id,
-    )
-    unchanged = kb.get_task(conn, task_id)
-    assert unchanged is not None
-    assert unchanged.status == "running"
-    assert unchanged.assignee == "builder"
-
     assert kb.request_review(
         conn,
         task_id,
-        reviewer="reviewer",
         summary="Corrected implementation.",
         expected_run_id=implementation.current_run_id,
     )
     restored = kb.get_task(conn, task_id)
     assert restored is not None
     assert restored.status == "review"
-    assert restored.assignee == "reviewer"
+    assert restored.assignee == "builder"
+    event = _event(kb.list_events(conn, task_id), "review_requested")
+    assert event.payload["review_route"] == "same_profile_fallback"
+    assert event.payload["same_profile_fallback"] is True
+
+
+def test_explicit_unknown_reviewer_is_rejected_without_changing_task(conn) -> None:
+    task_id = kb.create_task(conn, title="profile-safe review", assignee="builder")
+    implementation = kb.claim_task(conn, task_id, claimer="builder:1")
+    assert implementation is not None
+
+    ok, reason = kb.request_review(
+        conn,
+        task_id,
+        reviewer="placeholder-reviewer",
+        summary="ready",
+        expected_run_id=implementation.current_run_id,
+        with_reason=True,
+    )
+
+    assert ok is False
+    assert "does not exist" in reason
+    unchanged = kb.get_task(conn, task_id)
+    assert unchanged is not None
+    assert unchanged.status == "running"
+    assert unchanged.assignee == "builder"
+    assert unchanged.current_run_id == implementation.current_run_id
+
+
+def test_dispatcher_repairs_legacy_unknown_reviewer_to_implementer(conn) -> None:
+    task_id = kb.create_task(conn, title="legacy bad review", assignee="builder")
+    implementation = kb.claim_task(conn, task_id, claimer="builder:1")
+    assert implementation is not None
+    assert kb.request_review(
+        conn,
+        task_id,
+        reviewer="reviewer",
+        summary="ready",
+        expected_run_id=implementation.current_run_id,
+    )
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET assignee = 'missing-reviewer' WHERE id = ?",
+            (task_id,),
+        )
+
+    spawned = []
+    result = kbd.dispatch_once(
+        conn,
+        spawn_fn=lambda task, workspace: spawned.append(task.assignee) or 123,
+        max_spawn=1,
+    )
+
+    assert result.spawned[0][0] == task_id
+    assert spawned == ["builder"]
+    repaired = kb.get_task(conn, task_id)
+    assert repaired is not None
+    assert repaired.status == "running"
+    assert repaired.assignee == "builder"
+    event = _event(kb.list_events(conn, task_id), "review_reassigned")
+    assert event.payload["review_route"] == "same_profile_fallback"
+
+
+def test_dispatcher_legacy_repair_does_not_overwrite_concurrent_reroute(
+    conn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_id = kb.create_task(conn, title="concurrently rerouted review", assignee="builder")
+    implementation = kb.claim_task(conn, task_id, claimer="builder:1")
+    assert implementation is not None
+    assert kb.request_review(
+        conn,
+        task_id,
+        reviewer="reviewer",
+        summary="ready",
+        expected_run_id=implementation.current_run_id,
+    )
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET assignee = 'missing-reviewer' WHERE id = ?",
+            (task_id,),
+        )
+
+    db_path = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+    racer = kbc.connect(db_path)
+    original_fallback = kbd._review_implementer_fallback
+    interleaved = False
+
+    def reroute_after_dispatch_snapshot(db, candidate_id, profile_exists_fn):
+        nonlocal interleaved
+        fallback = original_fallback(db, candidate_id, profile_exists_fn)
+        if not interleaved:
+            interleaved = True
+            with kb.write_txn(racer):
+                rerouted = racer.execute(
+                    "UPDATE tasks SET assignee = 'reviewer' WHERE id = ? "
+                    "AND status = 'review' AND assignee = 'missing-reviewer'",
+                    (candidate_id,),
+                )
+                assert rerouted.rowcount == 1
+        return fallback
+
+    monkeypatch.setattr(kbd, "_review_implementer_fallback", reroute_after_dispatch_snapshot)
+    spawned = []
+    try:
+        result = kbd.dispatch_once(
+            conn,
+            spawn_fn=lambda task, workspace: spawned.append(task.assignee) or 123,
+            max_spawn=1,
+        )
+    finally:
+        racer.close()
+
+    assert interleaved is True
+    assert result.spawned == []
+    assert spawned == []
+    rerouted = kb.get_task(conn, task_id)
+    assert rerouted is not None
+    assert rerouted.status == "review"
+    assert rerouted.assignee == "reviewer"
+    assert not [
+        event for event in kb.list_events(conn, task_id)
+        if event.kind == "review_reassigned"
+    ]
 
 
 def test_review_changes_reapply_parent_gate(conn):

@@ -81,6 +81,9 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
     """Workers must end with a terminal board tool (kanban_complete / kanban_block /
     kanban_request_review / kanban_request_changes); a narrated stop is recorded
     as protocol_violation, so nudge once or twice first."""
+    # Delegates inherit the worker environment, but do not own its board task.
+    if getattr(agent, "platform", None) == "subagent":
+        return None
     try:
         from agent.kanban_stop import build_kanban_stop_nudge
 

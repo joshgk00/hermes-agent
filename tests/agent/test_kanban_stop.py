@@ -160,3 +160,18 @@ def test_nudge_still_fires_for_non_terminal_kanban_tool(clear_kanban_env):
     # The nudge offers every worker exit, not just close-out; a card that must go
     # through review must never be steered to ``kanban_complete`` alone.
     assert "kanban_request_review" in nudge and "kanban_block" in nudge
+
+
+def test_delegated_reviewer_does_not_inherit_owner_stop_gate(clear_kanban_env):
+    from types import SimpleNamespace
+    from agent.turn_stop_gates import _kanban_stop_nudge
+
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_parent")
+    reviewer = SimpleNamespace(platform="subagent", _kanban_stop_nudges=0)
+    owner = SimpleNamespace(platform="kanban", _kanban_stop_nudges=0)
+    messages = [{"role": "assistant", "content": "REJECTED: return verdict to owner."}]
+
+    assert _kanban_stop_nudge(reviewer, messages) is None
+    assert "t_parent" in _kanban_stop_nudge(owner, messages)
+    owner._kanban_stop_nudges = 2
+    assert _kanban_stop_nudge(owner, messages) is None

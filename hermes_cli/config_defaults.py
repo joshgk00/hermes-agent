@@ -1740,6 +1740,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 
     "cron": {
+        # Scheduled-work limits; null preserves interactive config inheritance.
+        "max_turns": None,
+        "job_max_turns": {},
+        "fallback_providers": None,  # [] disables cron's paid/auth fallbacks
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
         # Let cron-spawned agents use the cronjob toolset (the "cron-librarian" pattern). Off by
         # default: policy-denied in cron context to prevent unattended scheduling loops. Jobs
@@ -1826,6 +1830,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
     "kanban": {
+        "infrastructure_reliability": {
+            "enabled": False,
+            "adoption_cutoff": None,
+            "profiles": [],
+            "evidence_max_age_seconds": 900,
+            "approval_ttl_seconds": 900,
+            "approval_request_ttl_seconds": 3600,
+            "delegation": {
+                "enabled": False, "issuer_profiles": [], "routes": [],
+                "mandate_reference": "", "ttl_seconds": 3600,
+            },
+            "max_attempts": 2,
+            "routes": {},
+        },
         # Auto-subscribe the originating gateway/TUI session to completion + block events when
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.

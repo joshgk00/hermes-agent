@@ -53,6 +53,18 @@ def clean_attachment_filename(name: object) -> str:
 TURN_ORIGINS = frozenset({"process_notification", "delegation_result", "kanban_wake"})
 
 
+def is_quiet_kanban_wake(event: Any) -> bool:
+    """Only trusted synthetic Kanban events suppress routine turn presentation."""
+    return bool(getattr(event, "internal", False)
+                and (getattr(event, "metadata", None) or {}).get("wake_kind") == "kanban")
+
+
+def is_quiet_kanban_final(event: Any) -> bool:
+    """A queued chain's terminal turn, not its opening input, owns final presentation."""
+    quiet = getattr(event, "_quiet_kanban_final", None)
+    return quiet if isinstance(quiet, bool) else is_quiet_kanban_wake(event)
+
+
 class MessageType(Enum):
     """Types of incoming messages."""
     TEXT = "text"
@@ -233,6 +245,7 @@ class MessageEvent:
         while event is not None:
             event._interrupt_accepted = True
             event = getattr(event, "_rewritten_from", None)
+    _quiet_kanban_final: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
 
     def absorb_reply_expected(self, other: "MessageEvent") -> None:
         """One turn now answers *other* too: an addressed message wins, then an unknown one."""

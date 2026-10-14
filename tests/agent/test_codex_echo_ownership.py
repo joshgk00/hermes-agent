@@ -51,3 +51,29 @@ def test_only_submitted_leading_echo_is_excluded(tmp_path, platform_id, projecti
         assert users == (["accepted"] + extra) * 2
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_codex_final_projection_proves_only_completed_gateway_input(tmp_path, completed):
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        db.create_session(session_id="proof", source="mattermost", model="codex")
+        agent = SessionPersistenceMixin()
+        agent.session_id = "proof"
+        agent._session_db = db
+        agent._session_db_created = True
+        agent._last_flushed_db_idx = 0
+        agent._session_persist_lock = threading.RLock()
+        agent._gateway_input_owner = "origin-owner"
+        messages = [{"role": "user", "content": "question"}]
+        assert agent._flush_messages_to_session_db(messages)
+        turn = SimpleNamespace(
+            projected_messages=[{"role": "assistant", "content": "done"}],
+            submitted_user_text="question", final_text="done", interrupted=False,
+            error=None if completed else "interrupted")
+        assert _persist_projected_messages(agent, turn, messages)
+        assistant = db.get_messages_as_conversation("proof")[-1]
+        assert (assistant.get("display_metadata") or {}).get("gateway_completed_input_owner") == (
+            "origin-owner" if completed else None)
+    finally:
+        db.close()

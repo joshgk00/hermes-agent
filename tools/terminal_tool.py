@@ -22,6 +22,9 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 import json
 import logging
 import os
+import re
+import shlex
+import sys
 import time
 import threading
 import atexit
@@ -169,11 +172,13 @@ def _docker_has_host_access(config: dict[str, Any]) -> bool:
 
 
 def _check_all_guards(command: str, env_type: str,
-                      has_host_access: bool = False) -> dict:
+                      has_host_access: bool = False,
+                      preauthorized_decision=None) -> dict:
     """Delegate to the consolidated command guard with the CLI callback."""
     return _check_all_guards_impl(command, env_type,
                                   approval_callback=_get_approval_callback(),
-                                  has_host_access=has_host_access)
+                                  has_host_access=has_host_access,
+                                  preauthorized_decision=preauthorized_decision)
 
 
 from terminal_backends.environment import EnvironmentConnectionError
@@ -1225,9 +1230,11 @@ class _ApprovalVerdict:
     """
     note: Optional[str] = None
     approved_run: bool = False
+    decision: Optional[dict] = None
 
 
-def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool) -> _ApprovalVerdict:
+def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool,
+                         preauthorized_decision=None) -> _ApprovalVerdict:
     """Run the command guards; ``force`` skips the approval layers but not the floor
     (``check_preconfirmed_command_guards``).
     Raises :class:`_Rejected` when the command may not run (denied, or pending
@@ -1238,7 +1245,8 @@ def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *,
         if approval["approved"]:
             return _ApprovalVerdict(approved_run=True)
     else:
-        approval = _check_all_guards(command, env_type, has_host_access=has_host_access)
+        approval = _check_all_guards(command, env_type, has_host_access=has_host_access,
+                                     preauthorized_decision=preauthorized_decision)
     if not approval["approved"]:
         if approval.get("status") == "pending_approval":  # gateway ask mode
             raise _Rejected(_error_json(
@@ -1262,7 +1270,11 @@ def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *,
         return _ApprovalVerdict(
             note=f"Command required approval ({desc}) and was approved by the user.",
             approved_run=True,
+            decision=approval,
         )
+    if approval.get("delegated_approved"):
+        return _ApprovalVerdict(note="Authorized once by the configured task owner within recorded user scope.",
+                                approved_run=True, decision=approval)
     if approval.get("smart_approved"):
         return _ApprovalVerdict(note=f"Command was flagged ({desc}) and auto-approved by smart approval.")
     if approval.get("pre_approved"):
@@ -1465,6 +1477,7 @@ def _run_foreground(
     task_id: Optional[str], session_id: Optional[str], session_key: str, cwd_key: str,
     workdir: Optional[str], approval_note: Optional[str], clear_interrupt: bool,
     metered: bool = True,
+    protected_stdin: Optional[str] = None,
 ) -> str:
     """Execute in the foreground with retry on transient errors, then finalize. ``metered``
     is False for Hermes' own control-plane commands (``_host_local``)."""
@@ -1480,6 +1493,13 @@ def _run_foreground(
     if clear_interrupt:
         from tools.context import clear_current_thread_interrupt
         clear_current_thread_interrupt()
+
+    if protected_stdin is not None:
+        from tools.terminal_tool_stdin import run_protected_foreground
+        command_cwd = _resolve_command_cwd(
+            workdir=workdir, default_cwd=plan.cwd, session_key=session_key, env_type=env_type)
+        return run_protected_foreground(command, env, plan, stdin_data=protected_stdin,
+                                        cwd=command_cwd, approval_note=approval_note)
 
     for retry_count in range(max_retries + 1):
         try:
@@ -1611,6 +1631,275 @@ def _degraded_result(e: EnvironmentConnectionError, task_id: Optional[str]) -> s
     }, ensure_ascii=False)
 
 
+def _infra_admit(command: str, *, env_type: str, background: bool, force: bool) -> dict:
+    """Classify and authorize a task-bound infrastructure command."""
+    task_id = os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    state = {"task_id": task_id, "kind": None, "run_id": None, "live": None}
+    if not task_id:
+        return state
+    from hermes_cli import infrastructure_reliability as infra
+    from hermes_cli import kanban_db_connect
+
+    with kanban_db_connect.connect_closing() as conn:
+        if not infra.applies_to_task(conn, task_id):
+            return state
+        seen = infra.classify_command(conn, task_id, command)
+        state.update(kind=seen.kind, route=seen.route, plan=seen.plan)
+        state["run_id"] = infra.current_run_id(conn, task_id)
+        if seen.kind == "reject":
+            infra.record_blocked(conn, task_id, "admission", seen.reason)
+            raise _Rejected(_error_json(
+                f"Infrastructure reliability blocked this command: {seen.reason}. "
+                "Do not rephrase around the gate — correct the named condition.",
+                status="blocked",
+            ))
+        if seen.kind == "mutation":
+            state["live"] = infra.find_live_approval(conn, task_id, command)
+            if background:
+                raise _Rejected(_error_json(
+                    "An enrolled infrastructure mutation must run in the foreground so "
+                    "the same call records its real outcome.",
+                    status="blocked",
+                ))
+            if state["live"] is None and not force:
+                from hermes_cli.infrastructure_delegation import request_owner_decision
+                try:
+                    delegated = request_owner_decision(conn, task_id, command, state["run_id"])
+                except infra.InfrastructureReliabilityError as exc:
+                    raise _Rejected(_error_json(str(exc), status="blocked"))
+                if delegated is not None:
+                    raise _Rejected(json.dumps(delegated, ensure_ascii=False))
+                from tools.approval import can_resolve_human_approval_inline
+
+                if not can_resolve_human_approval_inline():
+                    try:
+                        request = infra.open_approval_request(
+                            conn, task_id, command,
+                            expected_run_id=state["run_id"], backend=env_type,
+                        )
+                    except infra.InfrastructureReliabilityError as exc:
+                        infra.record_blocked(conn, task_id, "approval_request", str(exc))
+                        raise _Rejected(_error_json(
+                            f"No human decision could be requested for this infrastructure mutation: {exc}",
+                            status="blocked",
+                        )) from exc
+                    parked = infra.park_task_for_approval(conn, task_id, request)
+                    raise _Rejected(json.dumps({
+                        "output": "",
+                        "exit_code": 1,
+                        "status": "blocked",
+                        "approval_request_id": request["request_id"],
+                        "task_parked": bool(parked),
+                        "error": (
+                            "This infrastructure mutation needs one human decision. "
+                            f"Approval request {request['request_id']} is recorded on the board; "
+                            "stop now and do not retry or rephrase."
+                        ),
+                    }, ensure_ascii=False))
+    return state
+
+
+def _infra_begin(command: str, env_type: str, state: dict, verdict: _ApprovalVerdict, force: bool,
+                 before_begin=None):
+    if state.get("kind") != "mutation":
+        return
+    from hermes_cli import infrastructure_reliability as infra
+    from hermes_cli import kanban_db_connect
+
+    with kanban_db_connect.connect_closing() as conn:
+        if state.get("live") is None:
+            decision = verdict.decision
+            if decision is None and not force:
+                import hashlib as _hashlib
+                from tools.approval import request_tool_approval
+
+                plan = state.get("plan") or {}
+                exact_key = _hashlib.sha256((
+                    f"{state['task_id']}:{plan.get('plan_digest', '')}:"
+                    f"{_hashlib.sha256(command.encode('utf-8')).hexdigest()}"
+                ).encode()).hexdigest()
+                decision = request_tool_approval(
+                    "terminal",
+                    f"Infrastructure route {state.get('route')!r} mutation on "
+                    f"{plan.get('target')} ({plan.get('intent')})",
+                    rule_key=f"infrastructure:{exact_key}",
+                )
+            if force or not decision or not decision.get("user_approved"):
+                reason = (
+                    "force cannot substitute for the exact one-action approval this route requires"
+                    if force
+                    else "no explicit human decision was recorded for this exact action"
+                )
+                raise _Rejected(_error_json(
+                    f"Infrastructure reliability blocked this mutation: {reason}.",
+                    status="blocked",
+                ))
+            infra.bind_approval(conn, state["task_id"], command, decision=decision)
+        protected_stdin = []
+        def resolve_input():
+            assert before_begin is not None
+            protected_stdin.append(before_begin())
+        try:
+            infra.begin_mutation(
+                conn, state["task_id"], command,
+                backend=env_type, expected_run_id=state.get("run_id"),
+                **({"before_begin": resolve_input} if before_begin is not None else {}),
+            )
+        except infra.InfrastructureReliabilityError as exc:
+            infra.record_blocked(conn, state["task_id"], "authorization", str(exc))
+            raise _Rejected(_error_json(
+                f"Infrastructure reliability blocked this mutation: {exc}",
+                status="blocked",
+            )) from exc
+        return protected_stdin[0] if protected_stdin else None
+
+
+def _infra_finalize(command: str, env_type: str, state: dict, result_json: str) -> str:
+    if state.get("kind") not in {"probe", "mutation"}:
+        return result_json
+    try:
+        result = json.loads(result_json)
+        if result.get("outcome_unknown"):
+            result["infrastructure_evidence"] = {
+                "status": "unknown",
+                "next": "Run the configured primary readback. Do not repeat the operation."}
+            return json.dumps(result, ensure_ascii=False)
+        from hermes_cli import infrastructure_reliability as infra
+        from hermes_cli import kanban_db_connect
+
+        with kanban_db_connect.connect_closing() as conn:
+            evidence = infra.record_terminal_result(
+                conn,
+                state["task_id"],
+                command=command,
+                backend=env_type,
+                exit_code=int(result.get("exit_code", 1)),
+                output=str(result.get("output") or ""),
+                expected_run_id=state.get("run_id"),
+            )
+        if evidence:
+            result["infrastructure_evidence"] = {
+                key: evidence.get(key)
+                for key in (
+                    "status", "probe", "role", "readback",
+                    "assertions_passed", "attempt_id",
+                )
+                if evidence.get(key) is not None
+            }
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as exc:
+        try:
+            result = json.loads(result_json)
+        except Exception:
+            result = {"output": "", "exit_code": 1}
+        result["infrastructure_evidence"] = {
+            "status": "unknown",
+            "error": str(exc),
+            "next": "Run the configured primary readback before anything else. Do not repeat the operation.",
+        }
+        return json.dumps(result, ensure_ascii=False)
+
+
+_SHELL_CONTROL_TOKEN_RE = re.compile(r"^[;&|()\n]+$")
+_SHELL_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_PYTHON_EXECUTABLE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$", re.IGNORECASE)
+
+
+def _shell_command_segments(command: str) -> list[list[str]]:
+    """Tokenize executable positions without evaluating shell content."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        tokens = list(lexer)
+    except (TypeError, ValueError):
+        return []
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if _SHELL_CONTROL_TOKEN_RE.fullmatch(token):
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _ringer_run_manifest(command: str) -> str | None:
+    """Return a real Ringer run's manifest argv, excluding diagnostic modes."""
+    for segment in _shell_command_segments(command):
+        argv = list(segment)
+        while argv and _SHELL_ASSIGNMENT_RE.match(argv[0]):
+            argv.pop(0)
+        if argv and os.path.basename(argv[0]) == "env":
+            argv.pop(0)
+            while argv and (argv[0].startswith("-") or _SHELL_ASSIGNMENT_RE.match(argv[0])):
+                argv.pop(0)
+        if not argv:
+            continue
+        executable = os.path.basename(argv[0])
+        if _PYTHON_EXECUTABLE_RE.fullmatch(executable):
+            script_index = 1
+            while script_index < len(argv) and argv[script_index] in {"-u", "-B", "-E", "-s", "-S", "-I"}:
+                script_index += 1
+            if script_index >= len(argv) or os.path.basename(argv[script_index]) != "ringer.py":
+                continue
+            subcommand_index = script_index + 1
+        elif executable == "ringer.py":
+            subcommand_index = 1
+        else:
+            continue
+        while subcommand_index < len(argv) and argv[subcommand_index].startswith("--config"):
+            subcommand_index += 1 if "=" in argv[subcommand_index] else 2
+        if subcommand_index >= len(argv) or argv[subcommand_index] != "run":
+            continue
+        run_argv = argv[subcommand_index + 1:]
+        if "--dry-run" in run_argv or "--verify-only" in run_argv:
+            continue
+        return run_argv[0] if run_argv else ""
+    return None
+
+
+def terminal_prelaunch_block(
+    args: dict[str, Any], *, outer_deadline_s: float | None = None
+) -> dict[str, Any] | None:
+    """Reject foreground work that cannot complete inside its observer."""
+    if args.get("background", False):
+        return None
+    command = args.get("command")
+    if not isinstance(command, str):
+        return None
+    manifest = _ringer_run_manifest(command)
+    requested_timeout = args.get("timeout")
+    try:
+        effective_timeout = float(requested_timeout) if requested_timeout is not None else float(_get_env_config()["timeout"])
+    except (KeyError, TypeError, ValueError):
+        effective_timeout = None
+    reason = None
+    if manifest is not None:
+        reason = "Ringer worker runs are durable long-running jobs and cannot be launched in a foreground terminal turn."
+    elif outer_deadline_s is not None and effective_timeout is not None and effective_timeout >= float(outer_deadline_s):
+        reason = f"The foreground terminal timeout ({effective_timeout:g}s) cannot fit inside the applicable outer tool deadline ({float(outer_deadline_s):g}s)."
+    if reason is None:
+        return None
+    result: dict[str, Any] = {
+        "output": "", "exit_code": -1, "status": "blocked",
+        "error": f"{reason} No process was started and no execution approval was consumed. Retry with background=true and notify=true, retain the returned session_id, and inspect that tracked process plus persisted run state before any relaunch.",
+        "guidance": {"background": True, "notify": True},
+        "effective_timeout": effective_timeout, "outer_deadline": outer_deadline_s,
+        "process_started": False, "approval_consumed": False,
+    }
+    if requested_timeout is not None:
+        result["requested_timeout"] = requested_timeout
+    if manifest is not None:
+        result["ringer_manifest"] = manifest
+    return result
+
+
 def terminal_tool(
     command: str,
     background: bool = False,
@@ -1626,6 +1915,7 @@ def terminal_tool(
     _completion_output_chars: int = 0,
     heartbeat: int = 0,
     persist_on_release: bool = False,
+    _protected_stdin_provider=None,
 ) -> str:
     """Execute *command* in the configured terminal environment; returns a JSON string.
 
@@ -1652,6 +1942,11 @@ def terminal_tool(
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
     plan = None
     try:
+        prelaunch_block = terminal_prelaunch_block({
+            "command": command, "background": background, "timeout": timeout,
+        })
+        if prelaunch_block is not None:
+            return json.dumps(prelaunch_block, ensure_ascii=False)
         plan = _plan_execution(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
         )
@@ -1660,6 +1955,18 @@ def terminal_tool(
             # From here on this IS a background=true call for the stripped command: every guard
             # below (lifecycle, workdir, self-repo, dangerous-command approval) sees what runs.
             command, background = auto_bg, True
+        env_type, cwd, effective_task_id = plan.env_type, plan.cwd, plan.effective_task_id
+
+        infra_state = _infra_admit(
+            command, env_type=env_type, background=background, force=force,
+        )
+        if _protected_stdin_provider is not None and (
+                infra_state.get("kind") != "mutation" or env_type != "local"
+                or background or pty or plan.promoted_from_foreground_timeout is not None):
+            raise _Rejected(_error_json(
+                "Protected input requires an enrolled local pipe foreground mutation without timeout promotion",
+                status="blocked"))
+
         env = _acquire_env(plan, task_id)
         # _lookup_active_env stamps whichever of the two keys holds the env.
         from terminal_backends.environment import shell_state_scope
@@ -1704,7 +2011,36 @@ def terminal_tool(
                 ))
             # Pre-exec security checks (floors + dangerous command detection);
             # force: the caller already vetted the command; the floor still runs.
-            verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+            live = infra_state.get("live") or {}
+            preauthorized = None
+            if live.get("authority") == "gateway_authenticated_human" and live.get("decision_id"):
+                preauthorized = {
+                    "user_approved": True, "decision_id": live["decision_id"],
+                    "authority": live["authority"], "session_key": live.get("session_key") or "",
+                }
+            if live.get("authority") == "delegated_task_authorization" and live.get("decision_id"):
+                preauthorized = {
+                    "delegated_approved": True, "user_approved": False,
+                    "authority": live["authority"], "decision_id": live["decision_id"],
+                    "session_key": live.get("session_key") or "",
+                }
+            verdict = _run_approval_guards(command, env_type, plan.config, force=force,
+                                           preauthorized_decision=preauthorized)
+            def before_begin():
+                from tools.terminal_tool_stdin import resolve_protected_stdin
+                try:
+                    return resolve_protected_stdin(
+                        _protected_stdin_provider, dict(infra_state, command=command),
+                        env=env, env_type=env_type, background=background, pty=pty,
+                        promoted=plan.promoted_from_foreground_timeout)
+                except Exception:
+                    # Provider exceptions can contain the protected value, including validation errors.
+                    raise _Rejected(_error_json(
+                        "Protected input unavailable or invalid; no command launched or attempt consumed",
+                        status="blocked")) from None
+
+            protected_stdin = _infra_begin(command, env_type, infra_state, verdict, force,
+                                          before_begin=before_begin if _protected_stdin_provider is not None else None)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:
@@ -1726,13 +2062,15 @@ def terminal_tool(
                 )
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
-                return _metered(None if _host_local else plan, result)
-            return _metered(None if _host_local else plan, _run_foreground(
+                return _metered(None if _host_local else plan, _infra_finalize(command, env_type, infra_state, result))
+            result = _run_foreground(
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
                 workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
                 metered=not _host_local,
-            ))
+                **({"protected_stdin": protected_stdin} if protected_stdin is not None else {}),
+            )
+            return _metered(None if _host_local else plan, _infra_finalize(command, env_type, infra_state, result))
     except _Rejected as r:
         return r.result_json
     except EnvironmentConnectionError as e:

@@ -20,9 +20,11 @@ def review_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_PROFILE", "builder")
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
-    # kanban_request_review now rejects reviewers that are not installed profiles (#106163).
-    (home / "profiles" / "reviewer").mkdir(parents=True)
-    (home / "profiles" / "reviewer" / "config.yaml").write_text("{}\n")  # identity marker
+    # Review routing now rejects profiles without a durable identity marker.
+    for profile in ("builder", "reviewer"):
+        profile_dir = home / "profiles" / profile
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "config.yaml").write_text("{}\n")
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     with kbc.connect() as conn:
@@ -123,6 +125,10 @@ def test_review_cli_round_trip_preserves_handoff(
 ) -> None:
     home = tmp_path / ".hermes"
     home.mkdir()
+    for profile in ("builder", "reviewer"):
+        profile_dir = home / "profiles" / profile
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "config.yaml").write_text("{}\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb._INITIALIZED_PATHS.clear()
@@ -163,6 +169,77 @@ def test_review_cli_round_trip_preserves_handoff(
         assert task.assignee == "builder"
 
 
+def test_tool_and_cli_reject_unknown_explicit_reviewer_without_mutation(
+    review_worker: str,
+) -> None:
+    from tools import kanban_tools as tools
+
+    rejected = json.loads(
+        tools._handle_request_review(
+            {"summary": "ready", "reviewer": "placeholder-reviewer"}
+        )
+    )
+    assert "does not exist" in rejected["error"]
+
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, review_worker)
+        assert task is not None
+        assert task.status == "running"
+        assert task.assignee == "builder"
+        run_id = task.current_run_id
+
+    output = kc.run_slash(
+        f"request-review {review_worker} --summary ready "
+        "--reviewer placeholder-reviewer"
+    )
+    assert "does not exist" in output
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, review_worker)
+        assert task is not None
+        assert task.status == "running"
+        assert task.assignee == "builder"
+        assert task.current_run_id == run_id
+
+
+def test_omitted_reviewer_uses_existing_implementer_for_second_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from tools import kanban_tools as tools
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    profile_dir = home / "profiles" / "builder"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "config.yaml").write_text("{}\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_PROFILE", "builder")
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="same-profile review", assignee="builder")
+        implementation = kb.claim_task(conn, task_id, claimer="builder:1")
+        assert implementation is not None
+    monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(implementation.current_run_id))
+
+    result = json.loads(tools._handle_request_review({"summary": "verified"}))
+    assert result["ok"] is True
+    assert result["reviewer"] == "builder"
+    assert result["review_route"] == "same_profile_fallback"
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, task_id)
+        assert task is not None
+        assert task.status == "review"
+        assert task.assignee == "builder"
+        event = [
+            item for item in kb.list_events(conn, task_id)
+            if item.kind == "review_requested"
+        ][-1]
+        assert event.payload["same_profile_fallback"] is True
+
+
 def test_domain_and_cli_review_handoffs_redact_before_persistence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -170,6 +247,10 @@ def test_domain_and_cli_review_handoffs_redact_before_persistence(
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    profile_dir = home / "profiles" / "builder"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "config.yaml").write_text("{}\n")
     secret = "ghp_" + "R" * 40
 
     with kbc.connect() as conn:
@@ -238,6 +319,10 @@ def test_cli_reopen_review_is_transition_first_and_redacts_reason(
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    profile_dir = home / "profiles" / "builder"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "config.yaml").write_text("{}\n")
     secret = "ghp_" + "Q" * 40
     with kbc.connect() as conn:
         invalid_id = kb.create_task(conn, title="not review", assignee="builder")

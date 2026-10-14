@@ -7,6 +7,7 @@ import logging
 import os
 import json
 import threading
+import uuid
 from pathlib import Path
 
 from persistence.core.io_guard import MemoryLock
@@ -92,6 +93,8 @@ class SessionSource:
     role_authorized: bool = False  # adapter granted access via role, not user ID
     # Multiplex profile this message routes to (None => active/default); namespaces the key.
     profile: Optional[str] = None
+    # Optional deterministic partition for internal work without changing delivery routing.
+    session_partition: Optional[str] = None
     # Transport-local fail-closed signal: explicit profile route whose target is not served.
     profile_route_rejected: bool = field(default=False, repr=False, compare=False)
     # Discord auto-thread metadata: explicit so pre-existing/renamed threads are never renamed.
@@ -138,7 +141,7 @@ class SessionSource:
     # optionals around the dual-written scope pair.
     _ALWAYS_FIELDS = ("chat_id", "chat_name", "chat_type", "user_id", "user_name", "thread_id", "chat_topic")
     _OPTIONAL_PRE_SCOPE = ("user_id_alt", "chat_id_alt")
-    _OPTIONAL_POST_SCOPE = ("parent_chat_id", "message_id", "profile")
+    _OPTIONAL_POST_SCOPE = ("parent_chat_id", "message_id", "profile", "session_partition")
     _OPTIONAL_TAIL = ("auto_thread_initial_name", "prospective_thread_id")
 
     def to_dict(self) -> dict[str, Any]:
@@ -502,6 +505,8 @@ class SessionEntry:
     session_id: str
     created_at: datetime
     updated_at: datetime
+    # A route replacement changes identity even when /resume selects the same old session ID.
+    route_incarnation: str = field(default_factory=lambda: uuid.uuid4().hex)
     origin: Optional[SessionSource] = None  # delivery routing
     display_name: Optional[str] = None
     platform: Optional[Platform] = None
@@ -575,6 +580,7 @@ class SessionEntry:
     def to_dict(self) -> dict[str, Any]:
         result = {
             "session_key": self.session_key, "session_id": self.session_id,
+            "route_incarnation": self.route_incarnation,
             "created_at": self.created_at.isoformat(), "updated_at": self.updated_at.isoformat(),
             "display_name": self.display_name,
             "platform": self.platform.value if self.platform else None,
@@ -632,6 +638,9 @@ class SessionEntry:
         transport_profile = data.get("transport_profile")
         return cls(
             session_key=session_key, session_id=session_id,
+            route_incarnation=data.get("route_incarnation") or uuid.uuid5(
+                uuid.NAMESPACE_URL, f"legacy-gateway-route:{session_key}:{session_id}:{data['created_at']}"
+            ).hex,
             created_at=datetime.fromisoformat(data["created_at"]),
             updated_at=datetime.fromisoformat(data["updated_at"]), origin=origin,
             display_name=data.get("display_name"), platform=platform,
@@ -795,7 +804,11 @@ def build_session_key(
     user_part = [str(participant_id)] if isolate_user and participant_id else []
     thread_part = [thread_id] if thread_id else []
     parts += user_part + thread_part if is_dm else thread_part + user_part
-    return ":".join(str(part) for part in parts)
+    key = ":".join(str(part) for part in parts)
+    if source.session_partition:
+        digest = hashlib.sha256(str(source.session_partition).encode()).hexdigest()[:20]
+        return f"{key}:internal:{digest}"
+    return key
 
 
 class _SessionFlight:
@@ -1303,14 +1316,37 @@ class SessionStore(
             entry = self._entry_locked(session_key)
             return dict(entry.model_override) if entry and entry.model_override else None
 
-    def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
+    def route_binding(self, session_key: str) -> Optional[tuple[str, str]]:
+        """Snapshot the durable session ID and route incarnation under one lock."""
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            return (entry.session_id, entry.route_incarnation) if entry else None
+
+    def register_on_route(self, session_key: str, expected: tuple[str, str], register) -> bool:
+        """Publish a card only while its originating route still owns this key."""
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None or (entry.session_id, entry.route_incarnation) != expected:
+                return False
+            register()
+            return True
+
+    def reset_session(self, session_key: str, display_name: Optional[str] = None,
+                      *, session_id: Optional[str] = None,
+                      route_incarnation: Optional[str] = None,
+                      expected_session_id: Optional[str] = None,
+                      expected_route_incarnation: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
         with self._lock:
             old_entry = self._entry_locked(session_key)
             if old_entry is None:
                 return None
+            if ((expected_session_id is not None and old_entry.session_id != expected_session_id)
+                    or (expected_route_incarnation is not None
+                        and old_entry.route_incarnation != expected_route_incarnation)):
+                return None
             now = _now()
-            session_id = _new_session_id(now)
+            session_id = session_id or _new_session_id(now)
             if old_entry.origin and old_entry.origin.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import reset_local_session
                 return reset_local_session(self, old_entry, session_id, now, display_name)
@@ -1323,6 +1359,7 @@ class SessionStore(
                 session_key, old_entry, session_id, now,
                 display_name=display_name if display_name is not None else old_entry.display_name,
                 is_fresh_reset=True,
+                **({"route_incarnation": route_incarnation} if route_incarnation else {}),
             )
         try:
             self._finish_route_transition(
@@ -1481,12 +1518,17 @@ class SessionStore(
                     "Session switch for %s refused: route moved from %s to %s after the caller's snapshot",
                     session_key, expected_session_id, old_entry.session_id,
                 )
-            # Adopt a delegate target under the route lock, after the CAS and BEFORE the route moves: a
-            # failed marker write leaves the old route intact, and a refused switch never adopts, so it
-            # has nothing to undo that an overlapping successful switch onto the same row relies on.
-            if not refused and self._persistence_for_key(session_key):
+            if refused:
+                return None
+            if self._persistence_for_key(session_key):
                 self._adopt_delegate_row(session_key, target_session_id)
-            if not refused and old_entry.session_id != target_session_id:
+            if old_entry.session_id == target_session_id:
+                # An explicit /resume is a boundary even when it selects the current transcript.
+                new_entry = self._replace_route_locked(
+                    session_key, old_entry, target_session_id, _now(),
+                    display_name=old_entry.display_name,
+                )
+            else:
                 new_entry = self._replace_route_locked(
                     session_key, old_entry, target_session_id, _now(),
                     display_name=old_entry.display_name, model_override=old_entry.model_override,
@@ -1502,10 +1544,6 @@ class SessionStore(
                         if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}
                     ),
                 )
-        if refused:
-            return None
-        if old_entry.session_id == target_session_id:
-            return old_entry
 
         try:
             if self._persistence_for_key(session_key) and old_entry.session_id:

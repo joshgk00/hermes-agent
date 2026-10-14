@@ -728,6 +728,15 @@ def _persist_projected_messages(agent, turn, messages: list[dict[str, Any]]) -> 
         projected_messages = projected_messages[1:]
     for projected_message in projected_messages:
         _redact_projected_assistant_row(projected_message)
+        if ((owner := getattr(agent, "_gateway_input_owner", None))
+                and projected_message.get("role") == "assistant" and not projected_message.get("tool_calls")
+                and getattr(turn, "final_text", None) and not getattr(turn, "interrupted", False)
+                and getattr(turn, "error", None) is None
+                and projected_message.get("content") == turn.final_text):
+            projected_message["display_metadata"] = {
+                **(projected_message.get("display_metadata") or {}),
+                "gateway_completed_input_owner": owner,
+            }
         append_message(messages, projected_message)
     if getattr(agent, "_session_db", None) is None:
         return False

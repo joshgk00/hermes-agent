@@ -1533,6 +1533,38 @@ def _apply_monitor_gate(
     return None, extra_prompt, _mon.context_block
 
 
+def _apply_cron_workload_limits(cfg: dict, job: dict) -> dict:
+    """Apply scheduled-work limits to a private config, never to chat config."""
+    import copy
+
+    result = copy.deepcopy(cfg)
+    policy = result.get("cron") or {}
+    limits = policy.get("job_max_turns") or {}
+    if not isinstance(limits, dict):
+        raise ValueError("cron.job_max_turns must be a mapping")
+    limit = limits.get(str(job.get("id", "")), policy.get("max_turns"))
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("cron max_turns must be a positive integer")
+        from hermes_cli.config import resolve_turn_limit
+
+        agent = result.setdefault("agent", {})
+        inherited = agent.get("max_turns", result.get("max_turns"))
+        agent["max_turns"] = min(limit, resolve_turn_limit(inherited))
+    fallbacks = policy.get("fallback_providers")
+    if fallbacks is not None:
+        if not isinstance(fallbacks, list):
+            raise ValueError("cron.fallback_providers must be a list or null")
+        if any(
+            not isinstance(entry, dict) or not entry.get("provider") or not entry.get("model")
+            for entry in fallbacks
+        ):
+            raise ValueError("cron fallback entries require provider and model")
+        result["fallback_providers"] = copy.deepcopy(fallbacks)
+        result.pop("fallback_model", None)
+    return result
+
+
 @dataclass
 class _CronJobConfig:
     """Config-derived inputs for one agent-backed cron run."""
@@ -2468,7 +2500,8 @@ def run_job(
         _reload_dotenv_and_publish_delivery_target(job)
 
         jc = _load_cron_job_config(job, job_id, job_name)
-        _cfg = jc.cfg
+        _cfg = _apply_cron_workload_limits(jc.cfg, job)
+        jc = _CronJobConfig(_cfg, jc.model, jc.model_cfg, jc.cron_default_provider)
         model = jc.model
         setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
         if setup.blocked is not None:

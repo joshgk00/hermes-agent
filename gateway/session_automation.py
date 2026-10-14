@@ -834,7 +834,7 @@ def _local_owner(authority, session_key):
     return None
 
 
-async def _reset_and_retarget_local(authority, runner, session_key, old_session_id, owner):
+async def _reset_and_retarget_local(authority, runner, session_key, old_session_id, owner, *, reset_kwargs=None):
     """A LOCAL route (the Bot Chat ``hermes peer dm`` lands in) keeps its FIFO owner across the
     reset, so nothing moves between FIFOs. Its queued automation rows (a DM that arrived while the
     exhausted turn ran) still name the pre-reset transcript and are retargeted at the fresh one,
@@ -846,7 +846,7 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
 
     def rotate_and_retarget():
         old_targets = store.lineage.lineage(old_session_id) or [old_session_id]
-        entry = runner.session_store.reset_session(session_key)
+        entry = runner.session_store.reset_session(session_key, **(reset_kwargs or {}))
         if entry is None or entry.session_id in old_targets:
             return entry, []
         return entry, store.admissions.retarget_local_automation(
@@ -860,7 +860,7 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
     return entry
 
 
-async def reset_and_rehome_messages(runner, session_key, old_session_id):
+async def reset_and_rehome_messages(runner, session_key, old_session_id, *, reset_kwargs=None):
     """The compression-exhaustion auto-reset: rotate the route to a fresh session and move the old
     owner's still-queued native ``messaging:*`` rows onto it, same order and request ids. Left
     behind they pause the old FIFO (``admission_conflict``) and never run, while a later message
@@ -881,9 +881,9 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     live = authority.sessions.get(old.session_id) if old and old_session_id else None
     local = _local_owner(authority, session_key) if authority else None
     if local is not None:
-        return await _reset_and_retarget_local(authority, runner, session_key, old_session_id, local), lambda: None
+        return await _reset_and_retarget_local(authority, runner, session_key, old_session_id, local, reset_kwargs=reset_kwargs), lambda: None
     if live is None:
-        return await runner.async_session_store.reset_session(session_key), lambda: None
+        return await runner.async_session_store.reset_session(session_key, **(reset_kwargs or {})), lambda: None
     import asyncio
     from gateway.session_authority import LiveSession
     from gateway.session_runtime_workers import tracked_write
@@ -894,7 +894,7 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     chat_source = lane_source(live.source)  # the rotation detaches the old conversation off the route
 
     def rotate_and_move():
-        entry = runner.session_store.reset_session(session_key)
+        entry = runner.session_store.reset_session(session_key, **(reset_kwargs or {}))
         if entry is None:
             return None, None, []
         new = SessionRef(authority.profile_id, authority.logical_owner(entry.session_id))

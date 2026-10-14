@@ -439,7 +439,8 @@ from gateway.platforms.base_exec_approval import (
     card_shows_whole_command, render_exec_approval)
 from gateway.platforms.base_streaming_tts import (
     AudioFormat, StreamingTTSHandle, streaming_tts_should_skip_whole_file, streaming_tts_turn_key)
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.platforms.event import (
+    MessageEvent, MessageType, ProcessingOutcome, is_quiet_kanban_final, is_quiet_kanban_wake)
 from gateway.warning_notifications import diagnostic_wake_muted
 from hermes_cli.observability.shared_metrics_gateway import records_delivery, stop_reply_clock
 from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, SECRET_CACHE_STORES
@@ -1548,8 +1549,8 @@ class ExecApprovalPrompt:
     command: str
     description: str
     smart_denied: bool
-    metadata: Optional[dict[str, Any]] = None
     request_id: Optional[str] = None  # the ``approval.gate`` request this card answers (and only that one)
+    metadata: Optional[dict[str, Any]] = None
 
     @property
     def choices(self) -> list[str]:
@@ -4031,7 +4032,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         skipped when streaming TTS already delivered audio this turn."""
         generation = getattr(interrupt_event, "_hermes_run_generation", None)
         return bool(
-            self._should_auto_tts_for_chat(event.source.chat_id)
+            not is_quiet_kanban_final(event) and self._should_auto_tts_for_chat(event.source.chat_id)
             and event.message_type == MessageType.VOICE and text_content and not media_files
             and not self._streaming_tts_turn_completed(session_key, generation, event=event))
 
@@ -4224,7 +4225,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                               metadata: Optional[dict]) -> Optional[asyncio.Task]:
         """Spawn the typing-refresh task, or None when this turn should show no indicator.
         ``stop_event`` is passed only when the (possibly overridden) ``_keep_typing`` accepts it."""
-        if not typing_refresh_wanted(self, event):  # heartbeats, and senders admission will drop (#149024)
+        if not typing_refresh_wanted(self, event) or is_quiet_kanban_wake(event):  # heartbeats / quiet kanban wakes
             return None
         kwargs: dict[str, Any] = {"metadata": metadata}
         if self._accepts_kwarg(self._keep_typing, "stop_event", var_kw=False, unknown=True):

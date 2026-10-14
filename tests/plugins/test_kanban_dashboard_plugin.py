@@ -50,6 +50,10 @@ def kanban_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for profile in ("builder", "new", "old", "ops", "researcher", "reviewer", "worker", "x"):
+        profile_dir = home / "profiles" / profile
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "config.yaml").write_text("{}\n")
     kb.init_db()
     return home
 
@@ -249,6 +253,77 @@ def test_patch_review_lifecycle_preserves_handoff_and_reopens(client):
             event.kind == "review_reopened"
             for event in kb.list_events(conn, task["id"])
         )
+
+
+def test_dashboard_review_rejects_unknown_profile_and_supports_omitted_fallback(client):
+    invalid = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "invalid reviewer", "assignee": "builder"},
+    ).json()["task"]
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{invalid['id']}",
+        json={
+            "status": "review",
+            "assignee": "placeholder-reviewer",
+            "summary": "ready",
+        },
+    )
+    assert response.status_code == 409
+    assert "does not exist" in response.json()["detail"]
+    unchanged = client.get(
+        f"/api/plugins/kanban/tasks/{invalid['id']}"
+    ).json()["task"]
+    assert unchanged["status"] == "ready"
+    assert unchanged["assignee"] == "builder"
+
+    bulk = client.post(
+        "/api/plugins/kanban/tasks/bulk",
+        json={
+            "ids": [invalid["id"]],
+            "status": "review",
+            "assignee": "placeholder-reviewer",
+            "summary": "ready",
+        },
+    )
+    assert bulk.status_code == 200
+    assert bulk.json()["results"][0]["ok"] is False
+    assert "does not exist" in bulk.json()["results"][0]["error"]
+    unchanged = client.get(
+        f"/api/plugins/kanban/tasks/{invalid['id']}"
+    ).json()["task"]
+    assert unchanged["status"] == "ready"
+    assert unchanged["assignee"] == "builder"
+
+    fallback = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "fallback reviewer", "assignee": "builder"},
+    ).json()["task"]
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{fallback['id']}",
+        json={"status": "review", "summary": "ready"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["task"]["status"] == "review"
+    assert response.json()["task"]["assignee"] == "builder"
+    with kbc.connect() as conn:
+        event = [
+            item for item in kb.list_events(conn, fallback["id"])
+            if item.kind == "review_requested"
+        ][-1]
+        assert event.payload["review_route"] == "same_profile_fallback"
+
+    explicit_empty = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "explicit empty reviewer", "assignee": "builder"},
+    ).json()["task"]
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{explicit_empty['id']}",
+        json={"status": "review", "assignee": "", "summary": "ready"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["task"]["status"] == "review"
+    assert response.json()["task"]["assignee"] == "builder"
+
 
 def test_reopening_parent_demotes_ready_child(client):
     """Reopening a completed parent must invalidate ready children immediately.
@@ -1202,6 +1277,7 @@ def test_specify_resolves_each_profiles_key_under_multiplex(kanban_home, tmp_pat
         ss.set_multiplex_active(was_active)
         launch_profile_policy._snapshot = snapshot
     assert seen == ["key-of-launch-a", "key-of-worker-b", "key-of-launch-a"]
+
 
 
 # ---------------------------------------------------------------------------

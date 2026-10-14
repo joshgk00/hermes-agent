@@ -21,6 +21,8 @@ class TurnContext:
     # Scheduled heartbeats are proactive work, not replies to the source message that
     # registered the watch.  Their routine delivery surfaces stay quiet.
     scheduled_heartbeat: bool = False
+    # Presentation-only: finals and interactive controls remain available.
+    quiet_progress: bool = False
     _run_still_current: Callable[[], bool] = field(default=lambda: True)
     _live_status_adapter: Any = None
     _live_status_mode: str = "off"
@@ -51,6 +53,7 @@ class TurnContext:
     context_prompt: Optional[str] = None
     channel_prompt: Optional[str] = None
     session_id: Optional[str] = None
+    route_incarnation: Optional[str] = None
     session_key: Optional[str] = None
     run_generation: Optional[int] = None
     process_task_id: str = ""

@@ -17,7 +17,8 @@ import importlib
 import logging
 import os
 import threading
-from typing import Any, Iterable, Optional
+import uuid
+from typing import Any, Iterable, Mapping, Optional
 
 from utils import env_var_enabled, is_truthy_value
 from agent.i18n import t
@@ -683,11 +684,30 @@ _NO_REVIEWER_PRESENT = "no human is present to review it"
 _NO_REVIEWER_PRECONFIRMED = "Hermes pre-confirmed it without a human reviewing it"
 
 
-def _user_approved(session_key: str, description: str) -> dict:
+def _user_approved(session_key: str, description: str, choice: str = "once") -> dict:
     """A human approval (incl. ESCALATE-then-approve or a smart-DENY owner
     override) resets the consecutive-denial tally."""
     _reset_denials(session_key)
-    return {"approved": True, "message": None, "user_approved": True, "description": description}
+    return {
+        "approved": True,
+        "message": None,
+        "user_approved": True,
+        "description": description,
+        "choice": choice,
+        "session_key": session_key,
+        "decision_id": uuid.uuid4().hex,
+    }
+
+
+def can_resolve_human_approval_inline() -> bool:
+    """Whether this process has a real human approval surface before returning."""
+    if _is_single_query_approval_context():
+        return False
+    if _is_cron_approval_context() or _is_unattended_platform_approval_context():
+        return False
+    if _is_gateway_approval_context():
+        return bool(_gateway_notify_cb(get_current_session_key()))
+    return _is_interactive_cli()
 
 
 def _gateway_notify_cb(session_key: str):
@@ -1132,7 +1152,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
         if not one_shot:
             _persist_choice(session_key, choice, pattern_keys)
         if spec.user_approved:
-            return _user_approved(session_key, description)
+            return _user_approved(session_key, description, choice)
         return _approved()
 
     if spec.transport:
@@ -1435,7 +1455,7 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
                 "human decision, so the block stands. Do not retry it by another route; ask the user "
                 "how to proceed when they are available.")
 
-    return _run_approval_gate(
+    result = _run_approval_gate(
         # Namespaced so plugin-rule approvals share the allowlist machinery without ever colliding with a real
         # command pattern key; the display target is a synthetic label for the display/allowlist layer.
         pattern_key=f"plugin_rule:{rule_key}", description=description,
@@ -1449,6 +1469,14 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
         no_human_block_message=(f"BLOCKED: {subject} but no interactive user or gateway is present "
                                 "to approve it. A plugin flagged this action for human confirmation."),
     )
+    if (
+        result.get("approved")
+        and not result.get("user_approved")
+        and not is_approval_bypass_active()
+        and can_resolve_human_approval_inline()
+    ):
+        return {**result, **_user_approved(get_current_session_key(), description)}
+    return result
 
 
 # --- Combined pre-exec guard (floors + dangerous command detection) ------------------------------------------------
@@ -1476,7 +1504,8 @@ def check_preconfirmed_command_guards(command: str, env_type: str, has_host_acce
 
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
-                             has_host_access: bool = False) -> dict:
+                             has_host_access: bool = False,
+                             preauthorized_decision: Optional[Mapping] = None) -> dict:
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
     ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
@@ -1494,6 +1523,27 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
         prepared = consume_prepared_guard(command, env_type, has_host_access)
         if prepared is not None:
             return prepared
+
+    if preauthorized_decision:
+        decision_id = str(preauthorized_decision.get("decision_id") or "").strip()
+        delegated = (preauthorized_decision.get("authority") == "delegated_task_authorization"
+                     and preauthorized_decision.get("delegated_approved") is True)
+        if (preauthorized_decision.get("user_approved") or delegated) and decision_id:
+            is_dangerous, pattern_key, description = detect_dangerous_command(command)
+            return {
+                "approved": True,
+                "message": None,
+                "description": description or "authorized by a recorded execution decision",
+                "user_approved": not delegated,
+                "delegated_approved": delegated,
+                "choice": "once",
+                "pattern_key": pattern_key if is_dangerous else "",
+                "session_key": str(preauthorized_decision.get("session_key") or ""),
+                "decision_id": decision_id,
+                "authority": str(
+                    preauthorized_decision.get("authority") or "gateway_authenticated_human"
+                ),
+            }
 
     approval_mode = approval_context._get_approval_mode()
     # A command the hardline scan could not finish is human-only: no bypass, allowlist glob,

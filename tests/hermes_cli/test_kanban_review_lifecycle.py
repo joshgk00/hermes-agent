@@ -41,6 +41,10 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for profile in ("builder", "lead-reviewer", "reviewer", "reviewer-a", "worker"):
+        profile_home = home / "profiles" / profile
+        profile_home.mkdir(parents=True)
+        (profile_home / "profile.yaml").write_text("{}\n", encoding="utf-8")
     kb.init_db()
     return home
 
@@ -232,11 +236,10 @@ def test_request_review_refuses_to_clear_live_claim_without_ownership(
         assert kb.get_task(conn, tid2).status == "review"
 
 
-def test_request_review_malformed_provenance_gets_distinct_reason(
+def test_request_review_malformed_provenance_uses_same_profile_fallback(
     kanban_home: Path,
 ) -> None:
-    """M1 regression: malformed re-review provenance is a named failure, not
-    the generic 'unknown id or not in running/ready'."""
+    """Malformed re-review provenance cannot strand an otherwise valid worker."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="provenance", assignee="builder")
         claimed = kb.claim_task(conn, tid)
@@ -263,13 +266,13 @@ def test_request_review_malformed_provenance_gets_distinct_reason(
             conn, tid, summary="v2",
             expected_run_id=retry.current_run_id, with_reason=True,
         )
-        assert ok is False
-        assert reason is not None and "provenance" in reason
-        # Passing reviewer explicitly recovers, as the reason instructs.
-        assert kb.request_review(
-            conn, tid, summary="v2", reviewer="reviewer",
-            expected_run_id=retry.current_run_id,
-        ) is True
+        assert ok is True
+        assert reason is None
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.assignee == "builder"
+        payload = _events(conn, tid, kind="review_requested")[-1][1]
+        assert payload["review_route"] == "same_profile_fallback"
 
 
 @pytest.mark.parametrize("blank", ["   ", "\n", "\t\n  "])
@@ -639,7 +642,16 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
     import hermes_cli.config as cfgmod
     import hermes_cli.profiles as profmod
 
+    reviewer_home = kanban_home / "profiles" / "reviewer"
+    reviewer_skill = reviewer_home / "skills" / "domain-specific-review"
+    reviewer_skill.mkdir(parents=True)
+    (reviewer_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (reviewer_skill / "SKILL.md").write_text(
+        "---\nname: domain-specific-review\ndescription: test\n---\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(profmod, "get_profile_dir", lambda name: reviewer_home)
     monkeypatch.setattr(
         cfgmod,
         "load_config",

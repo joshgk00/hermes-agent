@@ -15,6 +15,7 @@ import logging
 import mimetypes
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import unquote as _unquote
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import MessageDeduplicator
 from gateway.platforms.helpers import cancel_task
-from gateway.platforms.base import gateway_trust_env, BasePlatformAdapter, SendResult
+from gateway.platforms.base import gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, env_is_connected as _env_is_connected,
@@ -43,6 +44,8 @@ _CHANNEL_TYPE_MAP = {"D": "dm", "G": "group", "P": "group", "O": "channel"}
 _MATTERMOST_DISABLE_MENTIONS_PROPS = {"disable_mentions": True}
 
 _RECONNECT_BASE_DELAY, _RECONNECT_MAX_DELAY, _RECONNECT_JITTER = 2.0, 60.0, 0.2  # exponential backoff
+_APPROVAL_REACTION_TTL_SECONDS = 300.0
+_APPROVAL_REACTION_MAX_PROMPTS = 256
 
 _POST_WITH_FILE_ERROR = "Failed to post with file"
 _MEDIA_MSG_TYPES = (("image/", MessageType.PHOTO), ("audio/", MessageType.VOICE))  # first match wins
@@ -117,12 +120,16 @@ class MattermostAdapter(BasePlatformAdapter):
         self._ws_task: Optional[asyncio.Task] = None
         self._reconnect_task: Optional[asyncio.Task] = None
         self._closing = False
-        # Reply mode: "thread" to nest replies, "off" for flat messages.
+        # Reply mode: "thread" always nests, while follow_thread/smart only
+        # preserve a thread that the inbound message already belonged to.
         self._reply_mode: str = (
             config.extra.get("reply_mode", "") or _get_scoped_secret("MATTERMOST_REPLY_MODE", "off")).lower()
         self._last_post_status: Optional[int] = None  # POST-only, read by the broken-thread-root fallback
         self._last_post_error: str = ""
         self._dedup = MessageDeduplicator()
+        # Reaction controls are process-local and bounded to one live prompt per session.
+        self._approval_reaction_state: dict[str, dict[str, Any]] = {}
+        self._approval_post_by_session: dict[str, str] = {}
 
     def _is_configured_bot_user(self, user_id: str) -> bool:
         """Whether an inbound Mattermost sender is an explicitly configured peer bot.
@@ -209,7 +216,11 @@ class MattermostAdapter(BasePlatformAdapter):
         if file_ids is not None:
             base["file_ids"] = file_ids
         payload = _with_mentions_disabled(base)
-        if self._reply_mode == "thread":
+        if self._reply_mode in {"follow_thread", "smart"}:
+            thread_id = metadata.get("thread_id") if isinstance(metadata, dict) else None
+            if thread_id:
+                payload["root_id"] = str(thread_id)
+        elif self._reply_mode == "thread":
             # root_id from reply_to, else metadata["thread_id"]/["root_id"], resolved to the true thread root.
             candidate = reply_to or (
                 isinstance(metadata, dict) and (metadata.get("thread_id") or metadata.get("root_id")))
@@ -259,10 +270,23 @@ class MattermostAdapter(BasePlatformAdapter):
         self._ws_task = asyncio.create_task(self._ws_loop())
         self._mark_connected()
         self._wire_plugin_handlers(None)  # plugin-registered native handlers
+        if is_reconnect and getattr(self, "gateway_runner", None) is not None:
+            from gateway.run import _multiplex_profile_homes
+            from hermes_constants import get_hermes_home
+            runner = self.gateway_runner
+            homes = {get_hermes_home()}
+            if getattr(getattr(runner, "config", None), "multiplex_profiles", False):
+                homes.update(home for _, home in _multiplex_profile_homes(runner.config))
+            try:
+                await self.replay_pending_choice_answers(homes)
+            except Exception:
+                logger.exception("Mattermost pending choice recovery failed after reconnect")
         return True
 
     async def disconnect(self) -> None:
         self._closing = True
+        self._approval_reaction_state.clear()
+        self._approval_post_by_session.clear()
         await cancel_task(self._ws_task)
         if self._reconnect_task and not self._reconnect_task.done():
             self._reconnect_task.cancel()
@@ -292,6 +316,69 @@ class MattermostAdapter(BasePlatformAdapter):
                 break
         return result
 
+    async def send_choice_card(self, *, chat_id: str, question: str, choices: list[str],
+                               session_key: str, session_id: str, user_id: str, home: str,
+                               thread_id: Optional[str] = None, profile: Optional[str] = None,
+                               clarify_id: Optional[str] = None, multi_select: bool = False,
+                               origin_post_id: Optional[str] = None,
+                               origin_owner: Optional[str] = None,
+                               route_incarnation: Optional[str] = None) -> SendResult:
+        """Explicit registered card emission; ordinary final answers never auto-become cards."""
+        from plugins.platforms.mattermost.choice_cards import card_text, register_card
+        import uuid
+        if not (chat_id and question and choices and session_key and session_id and user_id and home):
+            return SendResult(success=False, error="Choice card requires a verified owner and origin")
+        session_store = getattr(getattr(self, "gateway_runner", None), "session_store", None)
+        if session_store is not None:
+            binding = session_store.route_binding(session_key)
+            if (binding is None or binding[0] != session_id
+                    or (route_incarnation is not None and binding[1] != route_incarnation)):
+                return SendResult(success=False, error="Choice card route changed before delivery")
+            route_incarnation = binding[1]
+        card_id = "Q-" + uuid.uuid4().hex[:10]
+        body = card_text(question, choices, card_id=card_id)
+        if len(body) > MAX_POST_LENGTH or len(choices) > 4:
+            return SendResult(success=False, error="Choice card must fit in one post")
+        # A flat DM card is its own reply root. An existing thread stays in that thread;
+        # never use the synthetic progress thread on an originally flat message.
+        # This is a routing invariant, not a reply-mode preference: even the
+        # default flat mode must keep a card issued in a thread in that thread.
+        payload = _with_mentions_disabled({"channel_id": chat_id, "message": body,
+                                           **({"root_id": thread_id} if thread_id else {})})
+        data = await self._api_post("posts", payload)
+        result = _post_result(data, "Failed to create choice card")
+        if result.success and result.message_id:
+            try:
+                def register():
+                    register_card(home=home, message_id=str(result.message_id), room_id=chat_id,
+                                  question=question, choices=choices, user_id=user_id,
+                                  session_key=session_key, session_id=session_id,
+                                  thread_id=thread_id, profile=profile, clarify_id=clarify_id,
+                                  multi_select=multi_select, card_id=card_id, origin_post_id=origin_post_id,
+                                  origin_owner=origin_owner,
+                                  route_incarnation=route_incarnation)
+                if (session_store is not None and not session_store.register_on_route(
+                        session_key, (session_id, route_incarnation), register)):
+                    # The POST escaped during a route transition. A remote stale card is
+                    # not authority; retract it before reporting the failed delivery.
+                    await self._api("DELETE", f"posts/{result.message_id}")
+                    return SendResult(success=False, error="Choice card route changed during delivery")
+                if session_store is None:
+                    register()
+            except Exception:
+                logger.exception("Mattermost: posted choice card could not be registered (post=%s)", result.message_id)
+                return SendResult(success=False, error="Choice card registration failed")
+        return result
+
+    async def send_clarify(self, chat_id: str, question: str, choices: Optional[list],
+                           clarify_id: str, session_key: str, metadata: _Metadata = None) -> SendResult:
+        binding = (metadata or {}).get("_mattermost_choice")
+        if not choices or not isinstance(binding, dict):
+            return await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
+        return await self.send_choice_card(
+            chat_id=chat_id, question=question, choices=choices, session_key=session_key,
+            clarify_id=clarify_id, **binding)
+
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         data = await self._api_get(f"channels/{chat_id}")
         if not data:
@@ -307,6 +394,72 @@ class MattermostAdapter(BasePlatformAdapter):
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         payload = _with_mentions_disabled({"message": self.format_message(content)})
         return _post_result(await self._api("PUT", f"posts/{message_id}/patch", payload), "Failed to edit post")
+
+    _EA_REACTIONS = {
+        "once": ("✅", "white_check_mark"),
+        "session": ("🟦", "large_blue_square"),
+        "always": ("♾️", "infinity"),
+        "deny": ("❌", "x"),
+    }
+    _EA_LEGEND = {
+        "once": "✅ approve once",
+        "session": "🟦 approve for this session",
+        "always": "♾️ always allow",
+        "deny": "❌ deny",
+    }
+
+    def _prune_approval_reaction_state(self) -> None:
+        """Remove expired prompts and cap abandoned state even while the adapter stays connected."""
+        now = time.monotonic()
+        expired = [
+            post_id for post_id, state in self._approval_reaction_state.items()
+            if float(state.get("expires_at", 0)) <= now]
+        for post_id in expired:
+            state = self._approval_reaction_state.pop(post_id, None)
+            if state:
+                self._approval_post_by_session.pop(str(state["session_key"]), None)
+        while len(self._approval_reaction_state) >= _APPROVAL_REACTION_MAX_PROMPTS:
+            post_id = next(iter(self._approval_reaction_state))
+            state = self._approval_reaction_state.pop(post_id)
+            self._approval_post_by_session.pop(str(state["session_key"]), None)
+
+    async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
+        """Render a dangerous-command prompt with Mattermost reaction controls and text fallback."""
+        choices = prompt.choices
+        message = (
+            f"{prompt.text}\n\nReact to choose:\n"
+            + "\n".join(self._EA_LEGEND[choice] for choice in choices)
+            + "\n\nText fallback: `/approve` or `/deny`."
+        )
+        result = await self.send(prompt.chat_id, message, metadata=prompt.metadata)
+        if not result.success or not result.message_id:
+            return result
+
+        self._prune_approval_reaction_state()
+        post_id = str(result.message_id)
+        chat_type = (await self.get_chat_info(prompt.chat_id)).get("type", "channel")
+        old_post_id = self._approval_post_by_session.get(prompt.session_key)
+        if old_post_id:
+            self._approval_reaction_state.pop(old_post_id, None)
+        self._approval_post_by_session[prompt.session_key] = post_id
+        self._approval_reaction_state[post_id] = {
+            "session_key": prompt.session_key,
+            "chat_id": prompt.chat_id,
+            "chat_type": chat_type,
+            "allowed_choices": set(choices),
+            "request_id": prompt.request_id,
+            "expires_at": time.monotonic() + _APPROVAL_REACTION_TTL_SECONDS,
+        }
+        for choice in choices:
+            try:
+                await self._api_post("reactions", {
+                    "user_id": self._bot_user_id,
+                    "post_id": post_id,
+                    "emoji_name": self._EA_REACTIONS[choice][1],
+                })
+            except Exception as exc:  # text fallback remains available
+                logger.debug("Mattermost: failed to seed approval reaction %s: %s", choice, exc)
+        return result
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None,
                          reply_to: Optional[str] = None, metadata: _Metadata = None) -> SendResult:
@@ -583,6 +736,9 @@ class MattermostAdapter(BasePlatformAdapter):
         return media_urls, media_types
 
     async def _handle_ws_event(self, event: dict[str, Any]) -> None:
+        if event.get("event") == "reaction_added":
+            await self._handle_approval_reaction(event)
+            return
         if event.get("event") != "posted":
             return
         data = event.get("data", {})
@@ -592,18 +748,36 @@ class MattermostAdapter(BasePlatformAdapter):
             return
         # Ignore own messages, system posts and redeliveries.
         sender_id, post_id = post.get("user_id", ""), post.get("id", "")
-        if sender_id == self._bot_user_id or post.get("type") or self._dedup.is_duplicate(post_id):
+        replay_card = event.get("_choice_replay")
+        if sender_id == self._bot_user_id or post.get("type") or (
+                not replay_card and self._dedup.is_duplicate(post_id)):
             return
         channel_id, is_dm = post.get("channel_id", ""), data.get("channel_type", "O") == "D"
         message_text = post.get("message", "")
-        if not is_dm:  # DMs need no gating; channels are mention-gated.
-            message_text = self._apply_channel_gating(channel_id, message_text)
-            if message_text is None:
-                return
         # Thread support: replies use root_id; in thread mode a top-level channel post is itself a valid root.
         thread_id = post.get("root_id") or None
         if not thread_id and self._reply_mode == "thread" and not is_dm and post_id:
             thread_id = post_id
+        from plugins.platforms.mattermost.choice_cards import origin_card, store_for_home
+        # A reply rooted on a flat card belongs to the original conversation,
+        # not a new session keyed on the bot's post. Reject another user's reply
+        # to that card rather than forwarding it as an ordinary instruction.
+        root_card = None
+        if post.get("root_id"):
+            probe = self.build_source(chat_id=channel_id, chat_type=_CHANNEL_TYPE_MAP.get(
+                data.get("channel_type", "O"), "channel"), user_id=sender_id, thread_id=thread_id)
+            self._canonicalize(probe)
+            if probe.profile_route_rejected:
+                return
+            runner = getattr(self, "gateway_runner", None)
+            home = runner._resolve_profile_home_for_source(probe) if runner else None
+            root_card = store_for_home(home).get_by_message_id(post["root_id"])
+            if root_card and root_card.metadata.get("kind") == "mattermost_choice":
+                if root_card.room_id != channel_id or root_card.metadata.get("user_id") != sender_id:
+                    return
+                if root_card.resolved and not replay_card:
+                    return
+                thread_id = root_card.thread_id
         if message_text[:1].isspace() and message_text.lstrip().startswith("/"):
             message_text = message_text.lstrip()
         chat_type = _CHANNEL_TYPE_MAP.get(data.get("channel_type", "O"), "channel")
@@ -629,11 +803,182 @@ class MattermostAdapter(BasePlatformAdapter):
             chat_id=channel_id, chat_type=chat_type,
             user_id=sender_id, user_name=data.get("sender_name", "").lstrip("@") or sender_id,
             thread_id=thread_id, message_id=post_id, is_bot=is_bot)
+        if source.profile_route_rejected:
+            return
+        self._canonicalize(source)
+        runner = getattr(self, "gateway_runner", None)
+        home = runner._resolve_profile_home_for_source(source) if runner else None
+        store = store_for_home(home)
+        session_key = runner._session_key_for_source(source) if runner else self._source_session_key(source)
+        referenced = store.choice_by_reference(room_id=channel_id, thread_id=thread_id,
+                                               user_id=sender_id, session_key=session_key,
+                                               text=message_text)
+        if referenced and (referenced.resolved or store.is_expired(referenced)) and not replay_card:
+            return
+        # Re-delivery of the winning post after a gateway restart must not
+        # become a fresh unrelated instruction when the in-memory dedup is gone.
+        if not replay_card and store.choice_answer_post_recorded(
+                room_id=channel_id, session_key=session_key,
+                user_id=sender_id, answer_post_id=post_id):
+            return
+        wire_root = post.get("root_id") or None
+        matched = origin_card(store, room_id=channel_id,
+                              thread_id=wire_root if root_card else thread_id,
+                              user_id=sender_id, session_key=session_key,
+                              root_id=wire_root, text=message_text)
+        if replay_card:
+            replayed = store.get_by_message_id(replay_card)
+            if (not replayed or replayed.session_key != session_key
+                    or replayed.room_id != channel_id or replayed.thread_id != source.thread_id
+                    or replayed.metadata.get("user_id") != sender_id
+                    or replayed.metadata.get("profile") != source.profile):
+                return
+            matched = (replayed, bool(wire_root))
+        if not is_dm:
+            if matched:
+                # A card reply in a channel is already bound to its exact owner,
+                # room and thread; do not demand an unrelated bot mention. Keep
+                # the channel allowlist, which is an independent intake gate.
+                allowed = _channel_id_set(_extra_or_secret(
+                    self.config.extra, "allowed_channels", "MATTERMOST_ALLOWED_CHANNELS", blank_is_unset=False))
+                if allowed and channel_id not in allowed:
+                    return
+            else:
+                message_text = self._apply_channel_gating(channel_id, message_text)
+                if message_text is None:
+                    return
+        choice_metadata = ({"_mattermost_card_post": matched[0].message_id,
+                            "_mattermost_card_anchored": matched[1],
+                            **({"_mattermost_replay": True} if replay_card else {})} if matched else {})
         from gateway.platforms.base import resolve_channel_prompt
         await self.handle_message(MessageEvent(
             text=message_text, message_type=msg_type, source=source, raw_message=post, message_id=post_id,
-            media_urls=media_urls, media_types=media_types,
+            media_urls=media_urls or None, media_types=media_types or None,
+            metadata=choice_metadata,
             channel_prompt=resolve_channel_prompt(self.config.extra, channel_id, None)))
+
+    async def replay_pending_choice_answers(self, homes) -> None:
+        """Re-admit recorded replies after a restart; normal ingress gates still apply."""
+        from plugins.platforms.mattermost.choice_cards import store_for_home
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            return
+        for home in homes:
+            for card in store_for_home(home).pending_choice_answers():
+                pending = card.metadata["pending_answer"]
+                post = pending["post"]
+                if not post.get("id") or not post.get("user_id"):
+                    continue
+                source = self.build_source(chat_id=card.room_id,
+                                           chat_type=_CHANNEL_TYPE_MAP.get(pending["channel_type"], "channel"),
+                                           user_id=post["user_id"], thread_id=card.thread_id)
+                self._canonicalize(source)
+                if (source.profile_route_rejected
+                        or runner._resolve_profile_home_for_source(source) != home
+                        or runner._delivery_adapter_for(source) is not self
+                        or runner._session_key_for_source(source) != card.session_key):
+                    continue
+                session_store = getattr(runner, "session_store", None)
+                if session_store is not None:
+                    entry = session_store._entries.get(card.session_key)
+                    if (entry is None or not entry.route_incarnation or not (
+                            entry.route_incarnation == card.metadata.get("route_incarnation")
+                            or (entry.session_id, entry.route_incarnation) == (
+                                pending.get("reset_session_id"), pending.get("reset_route_incarnation")))):
+                        continue
+                    # Crash after transcript persistence but before receipt write:
+                    # only a successful assistant turn for this exact input consumes it.
+                    history = session_store.load_transcript(entry.session_id)
+                    from plugins.platforms.mattermost.choice_cards import completed_input_owner
+                    owner = (card.metadata.get("origin_owner") if card.metadata.get("clarify_id")
+                             else completed_input_owner(source, post["id"]))
+                    if owner and any(
+                        row.get("role") == "assistant" and
+                        (row.get("display_metadata") or {}).get("gateway_completed_input_owner") == owner
+                        for row in history
+                    ):
+                        store_for_home(home).acknowledge_choice_answer(card.message_id, post["id"])
+                        continue
+                await self._handle_ws_event({"event": "posted", "data": {
+                    "post": json.dumps(post), "channel_type": pending["channel_type"]},
+                    "_choice_replay": card.message_id})
+
+    async def _handle_message_while_active(self, event: MessageEvent, session_key: str) -> None:
+        # The original agent thread may still be blocked in Event.wait. A card
+        # reply must cross the adapter's first guard inline, before the runner's
+        # authorized card claim; routing it to the pending FIFO loses the answer.
+        if event.allow_gateway_control and (event.metadata or {}).get("_mattermost_card_post"):
+            await self._dispatch_inline_reply(event)
+            return
+        await super()._handle_message_while_active(event, session_key)
+
+    async def _handle_approval_reaction(self, event: dict[str, Any]) -> None:
+        """Resolve the first valid, authorized reaction for a pending approval post."""
+        raw_reaction = (event.get("data") or {}).get("reaction")
+        try:
+            reaction = json.loads(raw_reaction) if isinstance(raw_reaction, str) else raw_reaction
+        except (json.JSONDecodeError, TypeError):
+            return
+        if not isinstance(reaction, dict):
+            return
+
+        post_id = str(reaction.get("post_id") or "")
+        state = self._approval_reaction_state.get(post_id)
+        if not state:
+            return
+        if float(state.get("expires_at", 0)) <= time.monotonic():
+            self._approval_reaction_state.pop(post_id, None)
+            self._approval_post_by_session.pop(str(state["session_key"]), None)
+            return
+        user_id = str(reaction.get("user_id") or "")
+        if not user_id or user_id == self._bot_user_id:
+            return
+        if self._is_sender_authorized(
+                user_id, str(state.get("chat_type") or "channel"), str(state["chat_id"])) is not True:
+            logger.warning("Mattermost: unauthorized approval reaction by %s on %s", user_id, post_id)
+            return
+
+        choice = {
+            "white_check_mark": "once", "heavy_check_mark": "once", "check": "once",
+            "blue_square": "session", "large_blue_square": "session",
+            "infinity": "always",
+            "x": "deny", "negative_squared_cross_mark": "deny", "no_entry_sign": "deny",
+        }.get(str(reaction.get("emoji_name") or "").strip().lower())
+        if choice is None or choice not in state["allowed_choices"]:
+            return
+
+        # No await occurs between lookup and pop, so concurrent deliveries have one winner.
+        claimed = self._approval_reaction_state.pop(post_id, None)
+        if claimed is None:
+            return
+        self._approval_post_by_session.pop(str(claimed["session_key"]), None)
+        try:
+            from tools.approval import resolve_gateway_approval
+            count = resolve_gateway_approval(
+                str(claimed["session_key"]), choice, request_id=claimed.get("request_id"))
+        except Exception as exc:
+            # Resolution did not happen; re-arm this prompt unless a newer one replaced it.
+            session_key = str(claimed["session_key"])
+            if session_key not in self._approval_post_by_session:
+                self._approval_post_by_session[session_key] = post_id
+                self._approval_reaction_state[post_id] = claimed
+            logger.error("Mattermost: failed to resolve approval reaction: %s", exc, exc_info=True)
+            return
+
+        logger.info(
+            "Mattermost reaction resolved %d approval(s) for session %s (choice=%s, user=%s)",
+            count, claimed["session_key"], choice, user_id)
+        if not count:
+            return
+        label = {
+            "once": "✅ Approved once", "session": "🟦 Approved for this session",
+            "always": "♾️ Always allowed", "deny": "❌ Denied",
+        }[choice]
+        await self._api_post("posts", _with_mentions_disabled({
+            "channel_id": str(claimed["chat_id"]),
+            "message": f"{label} by {user_id}",
+            "root_id": await self._resolve_root_id(post_id),
+        }))
 
 
 # --- Plugin standalone-send (out-of-process cron delivery via Mattermost REST) ---

@@ -32,6 +32,7 @@ from gateway.slash_commands_model import GatewayModelCommandsMixin
 from gateway.slash_commands_session import GatewaySessionCommandsMixin
 from gateway.slash_commands_login import GatewayLoginCommandsMixin
 from gateway.slash_commands_status import GatewayStatusCommandsMixin, history_unreadable
+from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.config import atomic_config_write, cfg_get
 from utils import atomic_json_write, is_truthy_value
 from hermes_cli._startup_fast import project_root_str
@@ -1331,12 +1332,98 @@ class GatewaySlashCommandsMixin(
             return session_key, t(stale_key), []
         return session_key, t(none_key), []
 
+    _INFRA_REQUEST_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+
+    async def _resolve_infra_approval_request(
+        self, event: MessageEvent, *, approve: bool, tokens: list[str]
+    ) -> Optional[str]:
+        """Resolve one durable request only for its exact authenticated principal."""
+        request_ids = [token for token in tokens if self._INFRA_REQUEST_ID_RE.match(token)]
+        if not request_ids:
+            return None
+        if len(request_ids) > 1:
+            return "Name one approval request at a time — an infrastructure decision authorizes one action."
+        request_id = request_ids[0]
+        widening = {"all", "always", "permanent", "permanently", "session", "ses"}
+        offered = [token for token in tokens if token in widening]
+        if offered:
+            return (
+                f"`{offered[0]}` cannot apply to an infrastructure approval: each one "
+                f"authorizes a single action. Reply `/approve once {request_id}` or "
+                f"`/deny {request_id}`."
+            )
+
+        from hermes_cli import infrastructure_reliability as _ir
+        from hermes_cli import kanban_db as _kb
+
+        located = await asyncio.to_thread(_ir.locate_approval_request, request_id)
+        if located is None:
+            return f"No open infrastructure approval request `{request_id}`."
+        source = event.source
+        principal = {
+            "platform": getattr(source.platform, "value", str(source.platform)),
+            "chat_id": str(source.chat_id or ""),
+            "thread_id": str(source.thread_id or ""),
+            "user_id": str(source.user_id or ""),
+            "user_id_alt": str(source.user_id_alt or ""),
+            "notifier_profile": str(source.profile or self._active_profile_name() or ""),
+        }
+        reason = " ".join(
+            token for token in event.get_command_args().strip().split()
+            if token.lower() != request_id and token.lower() != "once"
+        )[:280].strip()
+
+        def _decide() -> dict:
+            conn = kbc.connect(board=located["board"])
+            try:
+                decision = _ir.decide_approval_request(
+                    conn, located["task_id"], request_id,
+                    approve=approve, principal=principal, choice="once", reason=reason,
+                )
+                resumed, why = (False, "denied")
+                if approve:
+                    resumed, why = _ir.resume_after_decision(conn, located["task_id"], request_id)
+                return {"decision": decision, "resumed": resumed, "resume_note": why}
+            finally:
+                conn.close()
+
+        try:
+            outcome = await asyncio.to_thread(_decide)
+        except _ir.InfrastructureReliabilityError as exc:
+            logger.warning("Infrastructure approval %s rejected: %s", request_id, exc)
+            return f"That decision was not accepted: {exc}"
+        except Exception as exc:
+            logger.warning("Infrastructure approval %s failed: %s", request_id, exc, exc_info=True)
+            return f"The decision could not be recorded: {exc}"
+
+        task_id = located["task_id"]
+        if not approve:
+            return (
+                f"Denied infrastructure request `{request_id}`. Task {task_id} stays blocked"
+                + (f": {reason}" if reason else ".")
+            )
+        if outcome["resumed"]:
+            return (
+                f"Approved infrastructure request `{request_id}`, once. Task {task_id} "
+                "is back in the ready set and will run that one command."
+            )
+        return (
+            f"Approved infrastructure request `{request_id}`, once. Task {task_id} was "
+            f"not resumed ({outcome['resume_note']}); the approval stays bound to the "
+            "exact action for its next run."
+        )
+
     async def _handle_approve_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /approve — unblock waiting agent thread(s). They block inside approval/gate.py;
         signalling the event resumes them so the command executes inline (same flow as the CLI)."""
+        args = event.get_command_args().strip().lower().split()
+        infra_reply = await self._resolve_infra_approval_request(
+            event, approve=True, tokens=args,
+        )
+        if infra_reply is not None:
+            return infra_reply
         from approval.gate import resolve_gateway_approval
         # Args: "all", "all session", "all always", "session", "always" ("always" beats "session").
-        args = event.get_command_args().strip().lower().split()
         session_key, stale, request_ids = self._blocking_approval_or_stale(
             event, "gateway.approval_expired", "gateway.approve.no_pending", resolve_all="all" in args)
         if stale:
@@ -1358,6 +1445,13 @@ class GatewaySlashCommandsMixin(
         ``/deny <reason>`` (or ``/deny all <reason>``) attaches a one-line reason that is relayed back to
         the agent so it can adapt instead of only hearing "denied". Ported from qwibitai/nanoclaw#2832.
         """
+        infra_reply = await self._resolve_infra_approval_request(
+            event,
+            approve=False,
+            tokens=event.get_command_args().strip().lower().split(),
+        )
+        if infra_reply is not None:
+            return infra_reply
         from approval.gate import resolve_gateway_approval
         # A leading "all" denies every pending command; the rest (or the whole arg string without
         # "all") is the optional deny reason relayed to the agent, capped to a sane one-liner.

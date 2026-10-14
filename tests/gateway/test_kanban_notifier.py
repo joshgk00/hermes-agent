@@ -715,17 +715,28 @@ def _review_handoff_task(
         )
         kb.claim_task(conn, tid)
         run_id = kb.get_task(conn, tid).current_run_id
-        assert kb.request_review(
-            conn, tid, summary=summary, expected_run_id=run_id,
-        ) is True
+        ok, reason = kb.request_review(
+            conn, tid, summary=summary, expected_run_id=run_id, with_reason=True,
+        )
+        assert ok is True, reason
         return tid
     finally:
         conn.close()
 
 
+def _add_profile_identity(tmp_path, monkeypatch, profile):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    profile_home = home / "profiles" / profile
+    profile_home.mkdir(parents=True, exist_ok=True)
+    (profile_home / "profile.yaml").write_text("{}\n", encoding="utf-8")
+
+
 def test_review_requested_wakes_the_origin_session(tmp_path, monkeypatch):
     """A review handoff wakes the origin and carries the worker's summary."""
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "review-wake.db"))
+    _add_profile_identity(tmp_path, monkeypatch, "worker")
     kb.init_db()
     tid = _review_handoff_task()
 
@@ -785,6 +796,7 @@ def test_review_requested_does_not_wake_a_notify_only_subscription(
 ):
     """delivery_mode still decides whether a wake-worthy kind wakes at all."""
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "review-notify.db"))
+    _add_profile_identity(tmp_path, monkeypatch, "worker")
     kb.init_db()
     _review_handoff_task(delivery_mode="notify")
 

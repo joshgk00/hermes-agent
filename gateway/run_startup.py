@@ -305,6 +305,24 @@ class GatewayStartupMixin:
             # drain): a stuck _startup_restore_in_progress would queue every non-internal inbound
             # forever (run_inbound.py reads this flag first). See #116514.
             self._startup_restore_in_progress = False
+        # A choice was persisted before turn admission; if the process died in
+        # between, replay that exact wire post through the ordinary ingress gate.
+        # Only connected Mattermost adapters with matching profile routes act.
+        from gateway.run import _multiplex_profile_homes
+        from hermes_constants import get_hermes_home
+        homes = {get_hermes_home()}
+        if getattr(getattr(self, "config", None), "multiplex_profiles", False):
+            homes.update(home for _, home in _multiplex_profile_homes(self.config))
+        adapters = list(getattr(self, "adapters", {}).values())
+        for profile_adapters in getattr(self, "_profile_adapters", {}).values():
+            adapters.extend(profile_adapters.values())
+        for adapter in dict.fromkeys(adapters):
+            replay = getattr(adapter, "replay_pending_choice_answers", None)
+            if replay is not None and adapter.is_connected:
+                try:
+                    await replay(homes)
+                except Exception:
+                    logger.exception("Mattermost pending choice recovery failed; answer remains on disk")
         if drained:
             logger.info("Drained %d inbound message(s) queued during startup restore", drained)
 

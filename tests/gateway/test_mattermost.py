@@ -7,6 +7,7 @@ import pytest
 from unittest.mock import MagicMock, patch, AsyncMock
 
 from gateway.config import Platform, PlatformConfig
+from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageType
 from gateway.run import (
     _resolve_gateway_display_bool,
@@ -263,6 +264,44 @@ class TestMattermostSend:
         assert payload["root_id"] == "bad_root"
 
 
+class TestMattermostExecApproval:
+    def setup_method(self):
+        self.adapter = _make_adapter()
+        self.adapter._bot_user_id = "bot_user"
+        self.adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="approval_post"))
+        self.adapter._api_get = AsyncMock(return_value={"type": "D"})
+        self.adapter._api_post = AsyncMock(return_value={"ok": True})
+
+    @pytest.mark.asyncio
+    async def test_uses_prompt_choices_and_seeds_mobile_reactions(self):
+        result = await self.adapter.send_exec_approval(
+            "channel_1", "computer_use: click element 7", "session_1",
+            allow_permanent=True, allow_session=True, request_id="request_1")
+
+        assert result.message_id == "approval_post"
+        message = self.adapter.send.await_args.args[1]
+        assert "✅" in message and "🟦" in message and "♾️" in message and "❌" in message
+        assert "`/approve`" in message and "`/deny`" in message
+        assert [call.args[1]["emoji_name"] for call in self.adapter._api_post.await_args_list] == [
+            "white_check_mark", "large_blue_square", "infinity", "x"]
+        assert self.adapter._approval_reaction_state["approval_post"]["allowed_choices"] == {
+            "once", "session", "always", "deny"}
+        assert self.adapter._approval_reaction_state["approval_post"]["chat_type"] == "dm"
+        assert self.adapter._approval_reaction_state["approval_post"]["request_id"] == "request_1"
+
+    @pytest.mark.asyncio
+    async def test_only_exposes_allowed_prompt_choices(self):
+        await self.adapter.send_exec_approval(
+            "channel_1", "restricted", "session_1", allow_permanent=True,
+            allow_session=True, smart_denied=True)
+
+        message = self.adapter.send.await_args.args[1]
+        assert "🟦" not in message and "♾️" not in message
+        assert [call.args[1]["emoji_name"] for call in self.adapter._api_post.await_args_list] == [
+            "white_check_mark", "x"]
+        assert self.adapter._approval_reaction_state["approval_post"]["allowed_choices"] == {"once", "deny"}
+
+
 # ---------------------------------------------------------------------------
 # WebSocket event parsing
 # ---------------------------------------------------------------------------
@@ -364,6 +403,239 @@ class TestMattermostWebSocketParsing:
         assert msg_event.text == "/new"
         assert msg_event.message_type is MessageType.COMMAND
         assert msg_event.get_command() == "new"
+
+
+class TestMattermostExecApprovalReactions:
+    def setup_method(self):
+        self.adapter = _make_adapter()
+        self.adapter._bot_user_id = "bot_user_id"
+        self.adapter._api_get = AsyncMock(return_value={"id": "approval_post", "root_id": ""})
+
+    def _arm(self, allowed_choices=None, *, request_id="request_1"):
+        self.adapter._approval_reaction_state["approval_post"] = {
+            "session_key": "session_1", "chat_id": "channel_1",
+            "chat_type": "dm",
+            "allowed_choices": allowed_choices or {"once", "deny"},
+            "request_id": request_id,
+            "expires_at": time.monotonic() + 300,
+        }
+        self.adapter._approval_post_by_session["session_1"] = "approval_post"
+
+    @staticmethod
+    def _event(user_id, emoji_name="white_check_mark", post_id="approval_post"):
+        return {"event": "reaction_added", "data": {"reaction": json.dumps({
+            "post_id": post_id, "user_id": user_id, "emoji_name": emoji_name})}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("emoji_name", "choice"), [
+        ("white_check_mark", "once"),
+        ("large_blue_square", "session"),
+        ("infinity", "always"),
+        ("x", "deny"),
+    ])
+    async def test_authorized_reaction_resolves_exact_choice_once(
+            self, monkeypatch, emoji_name, choice):
+        resolved = MagicMock(return_value=1)
+        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolved)
+        checked = []
+        self.adapter.set_authorization_check(
+            lambda user_id, chat_type, chat_id: checked.append((user_id, chat_type, chat_id)) or user_id == "owner")
+        self.adapter._api_post = AsyncMock(return_value={"id": "ack"})
+        self._arm({"once", "session", "always", "deny"})
+
+        await self.adapter._handle_ws_event(self._event("owner", emoji_name))
+        await self.adapter._handle_ws_event(self._event("owner", emoji_name))
+
+        resolved.assert_called_once_with("session_1", choice, request_id="request_1")
+        assert checked == [("owner", "dm", "channel_1")]
+        self.adapter._api_post.assert_awaited_once()
+        acknowledgement = self.adapter._api_post.await_args.args[1]
+        assert acknowledgement["root_id"] == "approval_post"
+        assert acknowledgement["channel_id"] == "channel_1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("channel_type", "reply_mode", "thread_id"), [
+        ("D", "flat", None),
+        ("O", "thread", None),
+        ("D", "thread", "source_reply"),
+        ("O", "thread", "source_reply"),
+        ("O", "flat", "source_reply"),
+    ])
+    @pytest.mark.parametrize(("emoji_name", "choice", "label"), [
+        ("white_check_mark", "once", "✅ Approved once"),
+        ("large_blue_square", "session", "🟦 Approved for this session"),
+        ("infinity", "always", "♾️ Always allowed"),
+        ("x", "deny", "❌ Denied"),
+    ])
+    async def test_confirmation_uses_posted_prompt_canonical_root(
+            self, monkeypatch, channel_type, reply_mode, thread_id, emoji_name, choice, label):
+        """Exercise real send/resolution with a transport that rejects reply-to-reply roots."""
+        from tools import approval
+        from tools.approval_gateway_wait import _ApprovalEntry
+
+        posts = {
+            "source_root": {"id": "source_root", "channel_id": "channel_1", "root_id": ""},
+            "source_reply": {"id": "source_reply", "channel_id": "channel_1", "root_id": "source_root"},
+        }
+        confirmations = []
+
+        async def transport(method, path, payload=None):
+            if method == "GET":
+                if path == "channels/channel_1":
+                    return {"type": channel_type}
+                return posts[path.removeprefix("posts/")]
+            assert method == "POST"
+            assert payload is not None
+            if path == "reactions":
+                assert payload["post_id"] == "approval_post"
+                return {"ok": True}
+            assert path == "posts"
+            assert payload["channel_id"] == "channel_1"
+            if payload.get("root_id"):
+                root = posts[payload["root_id"]]
+                assert not root["root_id"], "Invalid RootId parameter: root is a threaded reply"
+                assert root["channel_id"] == payload["channel_id"]
+            post_id = "approval_post" if "approval_post" not in posts else "confirmation_post"
+            post = {"id": post_id, "root_id": "", **payload}
+            posts[post_id] = post
+            if post_id == "confirmation_post":
+                confirmations.append(post)
+            return post
+
+        # Only the HTTP boundary is replaced; send, thread resolution, and the
+        # central exact-request approval resolver all run their real code.
+        del self.adapter._api_get
+        monkeypatch.setattr(self.adapter, "_api", transport)
+        self.adapter._reply_mode = reply_mode
+        self.adapter.set_authorization_check(lambda user_id, *_args: user_id == "owner")
+        older = _ApprovalEntry({"command": "older pending command"})
+        selected = _ApprovalEntry({"command": "computer_use: harmless test prompt"})
+        monkeypatch.setitem(approval._gateway_queues, "session_1", [older, selected])
+        result = await self.adapter.send_exec_approval(
+            "channel_1", selected.data["command"], "session_1",
+            metadata={"thread_id": thread_id} if thread_id else None,
+            request_id=selected.data["request_id"])
+        assert result.success and result.message_id == "approval_post"
+        expected_root = "source_root" if thread_id and reply_mode == "thread" else "approval_post"
+        assert posts["approval_post"]["root_id"] == (
+            "source_root" if expected_root == "source_root" else "")
+        assert "`/approve`" in posts["approval_post"]["message"]
+        assert "`/deny`" in posts["approval_post"]["message"]
+
+        event = self._event("owner", emoji_name)
+        await self.adapter._handle_ws_event(event)
+        await self.adapter._handle_ws_event(event)
+
+        assert selected.event.is_set() and selected.result == choice
+        assert not older.event.is_set() and older.result is None
+        assert approval._gateway_queues["session_1"] == [older]
+        assert len(confirmations) == 1
+        assert confirmations[0]["root_id"] == expected_root
+        assert confirmations[0]["message"] == f"{label} by owner"
+        assert confirmations[0]["props"]["disable_mentions"] is True
+
+    @pytest.mark.asyncio
+    async def test_reaction_resolves_the_bound_request_not_an_older_request(self):
+        from tools import approval
+        from tools.approval_gateway_wait import _ApprovalEntry
+
+        older = _ApprovalEntry({"command": "older"})
+        selected = _ApprovalEntry({"command": "computer_use: key cmd+l"})
+        other_session = _ApprovalEntry({"command": "unrelated session"})
+        approval._gateway_queues["session_1"] = [older, selected]
+        approval._gateway_queues["session_2"] = [other_session]
+        self.adapter.set_authorization_check(lambda *_args: True)
+        self.adapter._api_post = AsyncMock(return_value={"id": "ack"})
+        self._arm(request_id=selected.data["request_id"])
+        try:
+            await self.adapter._handle_ws_event(self._event("owner"))
+
+            assert selected.event.is_set() and selected.result == "once"
+            assert not older.event.is_set() and older.result is None
+            assert not other_session.event.is_set() and other_session.result is None
+            assert approval._gateway_queues["session_1"] == [older]
+            assert approval._gateway_queues["session_2"] == [other_session]
+        finally:
+            approval._gateway_queues.pop("session_1", None)
+            approval._gateway_queues.pop("session_2", None)
+
+    @pytest.mark.asyncio
+    async def test_failed_resolution_rearms_prompt_without_acknowledging(self, monkeypatch):
+        monkeypatch.setattr("tools.approval.resolve_gateway_approval", MagicMock(side_effect=RuntimeError("boom")))
+        self.adapter.set_authorization_check(lambda *_args: True)
+        self.adapter._api_post = AsyncMock()
+        self._arm()
+
+        await self.adapter._handle_ws_event(self._event("owner"))
+
+        assert "approval_post" in self.adapter._approval_reaction_state
+        assert self.adapter._approval_post_by_session["session_1"] == "approval_post"
+        self.adapter._api_post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_stale_reaction_with_no_pending_approval_does_not_acknowledge(self, monkeypatch):
+        monkeypatch.setattr("tools.approval.resolve_gateway_approval", MagicMock(return_value=0))
+        self.adapter.set_authorization_check(lambda *_args: True)
+        self.adapter._api_post = AsyncMock()
+        self._arm()
+
+        await self.adapter._handle_ws_event(self._event("owner"))
+
+        assert "approval_post" not in self.adapter._approval_reaction_state
+        self.adapter._api_post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_expired_reaction_is_pruned_without_resolution(self, monkeypatch):
+        resolved = MagicMock(return_value=1)
+        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolved)
+        self.adapter.set_authorization_check(lambda *_args: True)
+        self._arm()
+        self.adapter._approval_reaction_state["approval_post"]["expires_at"] = time.monotonic() - 1
+
+        await self.adapter._handle_ws_event(self._event("owner"))
+
+        resolved.assert_not_called()
+        assert "approval_post" not in self.adapter._approval_reaction_state
+        assert "session_1" not in self.adapter._approval_post_by_session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("user_id", ["intruder", "bot_user_id"])
+    async def test_rejects_unauthorized_and_bot_users(self, monkeypatch, user_id):
+        resolved = MagicMock(return_value=1)
+        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolved)
+        self.adapter.set_authorization_check(lambda *_args: False)
+        self._arm()
+
+        await self.adapter._handle_ws_event(self._event(user_id))
+
+        resolved.assert_not_called()
+        assert "approval_post" in self.adapter._approval_reaction_state
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("emoji_name", "post_id"), [
+        ("infinity", "approval_post"),
+        ("white_check_mark", "unrelated_post"),
+    ])
+    async def test_unrelated_reaction_does_not_consume_prompt(
+            self, monkeypatch, emoji_name, post_id):
+        resolved = MagicMock(return_value=1)
+        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolved)
+        self.adapter.set_authorization_check(lambda *_args: True)
+        self._arm()
+
+        await self.adapter._handle_ws_event(self._event("owner", emoji_name, post_id))
+
+        resolved.assert_not_called()
+        assert "approval_post" in self.adapter._approval_reaction_state
+
+    @pytest.mark.asyncio
+    async def test_disconnect_clears_pending_approval_reactions(self):
+        self._arm()
+        self.adapter._session = None
+
+        await self.adapter.disconnect()
+
+        assert self.adapter._approval_reaction_state == {}
 
 
 # ---------------------------------------------------------------------------

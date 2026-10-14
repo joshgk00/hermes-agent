@@ -5,6 +5,7 @@ process with notify_on_complete (never refused: in one 1,393-agent run 454 refus
 re-sent lower/split/background, 251 of them test suites).
 """
 import json
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 # ---------------------------------------------------------------------------
@@ -139,6 +140,72 @@ class TestForegroundTimeoutCap:
         call_kwargs = mock_env.execute.call_args
         assert call_kwargs[1]["timeout"] == FOREGROUND_MAX_TIMEOUT
         assert "error" not in result or result["error"] is None
+
+
+class TestRingerForegroundPrelaunch:
+    INCIDENT = (
+        "python3.12 /Users/slaughterassistant/ringer/ringer.py run "
+        "/tmp/remediation-3-debian-manifest.json --verified "
+        "--identity josh-hermes"
+    )
+
+    def test_exact_incident_rejected_before_environment_or_approval(self):
+        from tools.terminal_tool import terminal_tool
+        with patch("tools.terminal_tool._get_env_config", return_value=_make_env_config()), \
+             patch("tools.terminal_tool._start_cleanup_thread") as cleanup, \
+             patch("tools.terminal_tool._check_all_guards") as approval, \
+             patch("tools.terminal_tool._acquire_env") as create:
+            result = json.loads(terminal_tool(command=self.INCIDENT, timeout=5000))
+        assert result["status"] == "blocked"
+        assert result["guidance"] == {"background": True, "notify": True}
+        assert result["process_started"] is False
+        assert result["approval_consumed"] is False
+        assert result["ringer_manifest"].endswith("remediation-3-debian-manifest.json")
+        cleanup.assert_not_called()
+        approval.assert_not_called()
+        create.assert_not_called()
+
+    def test_background_ringer_run_and_diagnostics_stay_allowed(self):
+        from tools.terminal_tool import terminal_prelaunch_block
+        assert terminal_prelaunch_block({
+            "command": self.INCIDENT, "background": True, "timeout": 5000,
+        }, outer_deadline_s=420) is None
+        for command in (
+            "python3.12 /opt/ringer/ringer.py models",
+            "python /opt/ringer/ringer.py lint manifest.json",
+            "python /opt/ringer/ringer.py scoreboard",
+            "python /opt/ringer/ringer.py run manifest.json --dry-run",
+            "echo 'python /opt/ringer/ringer.py run manifest.json'",
+            "cat notes-about-ringer.py",
+        ):
+            assert terminal_prelaunch_block(
+                {"command": command, "timeout": 180}, outer_deadline_s=420
+            ) is None
+
+    def test_executor_blocks_before_approval_or_dispatch(self):
+        from agent.tool_executor import _run_agent_tool_execution_middleware
+        guardrails = MagicMock()
+        execute = MagicMock(side_effect=AssertionError("must not dispatch"))
+        begin = MagicMock()
+        agent = SimpleNamespace(
+            session_id="session", _current_turn_id="turn",
+            _current_api_request_id="request", _tool_guardrails=guardrails,
+        )
+        with patch("hermes_cli.plugins._dispatch_pre_tool_call_hooks") as approval:
+            managed = _run_agent_tool_execution_middleware(
+                agent, function_name="terminal",
+                function_args={"command": self.INCIDENT, "timeout": 5000},
+                effective_task_id="task", tool_call_id="call", execute=execute,
+                begin_execution=begin, outer_deadline_s=420,
+            )
+        result = json.loads(managed.result)
+        assert result["process_started"] is False
+        assert result["approval_consumed"] is False
+        approval.assert_not_called()
+        guardrails.before_call.assert_not_called()
+        execute.assert_not_called()
+        begin.assert_called_once_with(None)
+
 
 class TestPromotionKeepsTheDetachmentGuard:
     def test_over_cap_timeout_with_shell_backgrounding_is_still_refused(self):

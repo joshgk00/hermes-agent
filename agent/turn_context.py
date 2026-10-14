@@ -780,6 +780,9 @@ def _stage_turn_user_message(
         user_msg["display_kind"] = persist_user_display_kind
     if persist_user_display_metadata:
         user_msg["display_metadata"] = persist_user_display_metadata
+    # The completed assistant row carries the identity of this input in the SAME
+    # transcript write. A gateway can then reconcile a crash before its own receipt.
+    agent._gateway_input_owner = (persist_user_display_metadata or {}).get("gateway_input_owner")
     # The platform message id survives the turn-start flush; restart drain-window
     # recovery dedups via ``has_platform_message_id`` against this row.
     if persist_user_platform_id is not None:

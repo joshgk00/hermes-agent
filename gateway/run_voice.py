@@ -21,7 +21,7 @@ from typing import Dict, List, Optional
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.platforms.base import build_auto_tts_output_path
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, is_quiet_kanban_final
 from gateway.session import SessionSource
 
 logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
@@ -464,7 +464,7 @@ class GatewayVoiceMixin:
         """False when voice_mode is off for this chat, the response is empty/an error, the agent
         already called text_to_speech this turn, or voice input + base adapter auto-TTS handled it
         — UNLESS streaming consumed the response (already_sent): then the runner must do it."""
-        if not response or response.startswith("Error:"):
+        if is_quiet_kanban_final(event) or not response or response.startswith("Error:"):
             return False
         # A2A is agent-to-agent text. The adapter has no native send_voice, so
         # global voice.auto_tts (Desktop "Read replies aloud") would synthesize

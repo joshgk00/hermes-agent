@@ -127,6 +127,23 @@ def _mock_response(content="Hello", finish_reason="stop", tool_calls=None):
     return SimpleNamespace(choices=[choice], model="test/model", usage=None)
 
 
+def test_gateway_completed_input_proof_is_durable_with_successful_final_row(tmp_path):
+    agent = _make_agent()
+    db_path = tmp_path / "state.db"
+    db = _attach_real_session_db(agent, db_path, "completion-proof")
+    agent.client.chat.completions.create.return_value = _mock_response("Completed")
+    try:
+        result = agent.run_conversation(
+            "Question", persist_user_display_metadata={"gateway_input_owner": "original-owner"})
+    finally:
+        db.close()
+    assert result["completed"] is True
+    rows = _durable_messages(db_path, "completion-proof")
+    assert rows[-1]["role"] == "assistant"
+    assert rows[-1]["display_metadata"]["gateway_completed_input_owner"] == "original-owner"
+    assert rows[0]["display_metadata"].get("gateway_completed_input_owner") is None
+
+
 # ---------------------------------------------------------------------------
 # Contract 1: run_conversation persists the assistant tool-call block BEFORE
 # tool execution begins.

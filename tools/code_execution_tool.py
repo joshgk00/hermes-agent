@@ -747,6 +747,30 @@ def execute_code(
         return tool_error("No code provided. execute_code requires a non-empty 'code' "
                           "parameter containing Python source. To run shell commands, use terminal(command=...) instead.")
     # Gated on PID-file ownership, not the inherited env marker.
+    infra_task = os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    if infra_task:
+        try:
+            from hermes_cli import infrastructure_reliability as infra
+            from hermes_cli import kanban_db_connect
+
+            with kanban_db_connect.connect_closing() as conn:
+                infra_blocked = (
+                    infra.applies_to_task(conn, infra_task)
+                    and infra.latest_plan(conn, infra_task) is not None
+                    and infra.script_carries_mutation(code)
+                )
+        except Exception as exc:
+            return tool_error(
+                "Infrastructure reliability state could not be verified, so this "
+                f"script was not run: {exc}"
+            )
+        if infra_blocked:
+            return tool_error(
+                "This script contains a mapped infrastructure route mutation. Run it "
+                "through terminal() as one simple command so its approval, target "
+                "context, and outcome are recorded."
+            )
+
     # Hard-block gateway-lifecycle commands, mirroring the terminal_tool guard (#68289): without this,
     # execute_code is a straight bypass — the terminal() path refuses `launchctl bootout ai.hermes.gateway`,
     # but the identical command inside `os.system(...)` / `subprocess.run([...])` here sailed through and

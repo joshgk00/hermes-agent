@@ -431,7 +431,45 @@ class GatewayTurnPersistenceMixin:
                 response = f"{response}\n\n{guidance}" if response else guidance
         elif agent_result.get("compression_exhausted") and session_entry and session_key:
             if not self._hmwa_defer_exhaustion_reset(session_entry, session_key, source):
-                session_entry = await self._hmwa_rotate_exhausted_session(session_entry, session_key, source)
+                reset_kwargs = None
+                candidate_id = None
+                choice_post = (getattr(event, "metadata", None) or {}).get("_mattermost_recovery_post") if event is not None else None
+                if source.platform == Platform.MATTERMOST and event is not None:
+                    from hermes_state_ids import new_session_id
+                    from plugins.platforms.mattermost.choice_cards import store_for_home
+                    from uuid import uuid4
+                    card_store = store_for_home(self._resolve_profile_home_for_source(source))
+                    answer_post_id = event.message_id
+                    if not choice_post:
+                        waiter = card_store.pending_choice_waiter_for_turn(
+                            session_key, session_entry.route_incarnation, event.message_id)
+                        if waiter:
+                            choice_post, answer_post_id = waiter
+                    if choice_post and answer_post_id:
+                        candidate_id = new_session_id(hex_len=8)
+                        candidate_incarnation = uuid4().hex
+                        if card_store.prepare_choice_reset(
+                            choice_post, session_key=session_key, session_id=session_entry.session_id,
+                            route_incarnation=session_entry.route_incarnation,
+                            answer_post_id=answer_post_id, next_session_id=candidate_id,
+                            next_route_incarnation=candidate_incarnation,
+                        ):
+                            reset_kwargs = {
+                                "session_id": candidate_id,
+                                "route_incarnation": candidate_incarnation,
+                                "expected_session_id": session_entry.session_id,
+                                "expected_route_incarnation": session_entry.route_incarnation,
+                            }
+                        else:
+                            candidate_id = None
+                session_entry = await self._hmwa_rotate_exhausted_session(
+                    session_entry, session_key, source, reset_kwargs=reset_kwargs)
+                if session_entry is None:
+                    # An explicit /new or /resume crossed the reset; neither stale output nor a
+                    # pending answer may be delivered into the new route.
+                    return None, None
+                if candidate_id and session_entry.session_id != candidate_id:
+                    return None, None
                 self._hmwa_replay_exhausted_request(event, agent_result, session_entry, session_key, source)
             response = (response or "") + t("gateway.session.auto_reset_context_exhausted")
         return response, session_entry
@@ -499,12 +537,12 @@ class GatewayTurnPersistenceMixin:
             session_entry, session_key, source)
         return True
 
-    async def _hmwa_rotate_exhausted_session(self, session_entry, session_key, source):
-        """The compression-exhaustion auto-reset itself; returns the route's (fresh) entry."""
+    async def _hmwa_rotate_exhausted_session(self, session_entry, session_key, source, reset_kwargs=None):
+        """The compression-exhaustion auto-reset itself; returns the route's (fresh) entry, or None when a CAS reset lost a race."""
         logger.info("Auto-resetting session %s after compression exhaustion.", session_entry.session_id)
         from gateway.session_automation import move_route_wakes, reset_and_rehome_messages
         # Messages queued behind the exhausted turn still run, on the fresh session (unlike /new).
-        new_entry, release_fresh = await reset_and_rehome_messages(self, session_key, session_entry.session_id)
+        new_entry, release_fresh = await reset_and_rehome_messages(self, session_key, session_entry.session_id, reset_kwargs=reset_kwargs)
         try:
             await move_route_wakes(self, session_key, session_entry.session_id)
             self._evict_cached_agent(session_key)
@@ -534,6 +572,8 @@ class GatewayTurnPersistenceMixin:
             # Only now may the fresh session's FIFO claim (it is fenced until here, against every
             # scheduler): after eviction, scope clear and binding sync.
             release_fresh()
+        if reset_kwargs is not None and new_entry is None:
+            return None
         return session_entry
 
     @staticmethod
@@ -569,7 +609,7 @@ class GatewayTurnPersistenceMixin:
     ):
         """Persist this turn to the transcript (session_meta on first turn, user-only on transient
         failure, nothing on context overflow), update last_prompt_tokens, and re-baseline the
-        cached agent's message count."""
+        cached agent's message count. Return whether this turn was written to the transcript."""
         from gateway.run import _resolve_gateway_model
         ts = time.time()  # Unix epoch float — consistent with DB storage
         store = self.async_session_store
@@ -638,9 +678,19 @@ class GatewayTurnPersistenceMixin:
                     # Edge case: fall back to simple user/assistant rows.
                     await store.append_to_transcript(sid, _user_row, skip_db=agent_persisted)
                     if response:
+                        completed_owner = (
+                            prepared.persistence_owner
+                            if agent_result.get("completed") is True
+                            and not agent_result.get("failed")
+                            and not agent_result.get("partial")
+                            and not agent_result.get("interrupted") else None
+                        )
+                        assistant_row = {"role": "assistant", "content": response, "timestamp": ts}
+                        if completed_owner:
+                            assistant_row["display_metadata"] = {
+                                "gateway_completed_input_owner": completed_owner}
                         await store.append_to_transcript(
-                            sid, {"role": "assistant", "content": response, "timestamp": ts},
-                            skip_db=agent_persisted,
+                            sid, assistant_row, skip_db=agent_persisted,
                         )
                 else:
                     # Attach the inbound platform message_id to the first user entry so platform-level
@@ -650,6 +700,16 @@ class GatewayTurnPersistenceMixin:
                         if msg.get("role") == "system":
                             continue  # rebuilt each run
                         entry = {**msg, "timestamp": ts}
+                        if (msg is new_messages[-1] and msg.get("role") == "assistant"
+                                and not msg.get("tool_calls") and prepared.persistence_owner
+                                and agent_result.get("completed") is True
+                                and not agent_result.get("failed")
+                                and not agent_result.get("partial")
+                                and not agent_result.get("interrupted")):
+                            entry["display_metadata"] = {
+                                **(entry.get("display_metadata") or {}),
+                                "gateway_completed_input_owner": prepared.persistence_owner,
+                            }
                         if (
                             not _user_msg_id_attached
                             and msg.get("role") == "user"
@@ -670,6 +730,7 @@ class GatewayTurnPersistenceMixin:
         # the coherence guard snapshots at agent-BUILD time, so our own writes would otherwise
         # trigger a rebuild next turn (destroying prompt caching).
         await self._refresh_agent_cache_message_count(session_key, sid)
+        return not is_context_overflow_failure
 
     async def _hmwa_retain_content_policy_refused_turn(self, sid, session_key, boundary_row_id=None):
         """Retain a safety-refused turn for display while forcing the next turn to rebuild from the

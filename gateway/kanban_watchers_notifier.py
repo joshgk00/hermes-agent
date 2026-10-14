@@ -337,9 +337,16 @@ class _Collector:
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
+        from hermes_cli import kanban_followthrough as _ft
+
+        managed_followthrough = _ft.manages_task(conn, sub["task_id"])
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
+        return {
+            "sub": sub, "old_cursor": old_cursor, "cursor": cursor,
+            "events": events, "task": task, "board": slug,
+            "managed_followthrough": managed_followthrough,
+        }
 
     def collect_board(self, slug: str) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
@@ -534,7 +541,10 @@ class _KanbanNotification:
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         mode = sub.get("delivery_mode") or "notify"
-        self.wake_agent = mode in ("notify+wake", "wake")
+        self.wake_agent = (
+            mode in ("notify+wake", "wake")
+            and not d.get("managed_followthrough", False)
+        )
         self.send_passive = mode != "wake"
         # Worker handoff carried into the synthetic wake turn so the woken
         # creator doesn't re-decompose work already on the board.
@@ -689,7 +699,7 @@ class _KanbanNotification:
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
                                notification_category="diagnostic" if self.wake_diagnostic else "result",
-                               display_text=self.synth.partition("\n")[0])
+                               display_text=self.synth.partition("\n")[0], wake_kind="kanban")
         self._log_woke()
 
     async def _send_event(self, ev: Any, msg: str) -> bool:

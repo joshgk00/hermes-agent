@@ -22,6 +22,23 @@ def inherit_creator_origin(
     _inherit_notify_subs(conn, task_id, (creator_task_id,), created_at=created_at)
 
 
+def triage_intake_eligible(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Only untouched intake may be rewritten or fanned out automatically.
+
+    Recovery preserves the existing objective, receipts and owner. Check again
+    inside the writer transaction because planning happens outside that lock.
+    """
+    return conn.execute(
+        "SELECT 1 FROM tasks t WHERE t.id = ? AND t.status = 'triage' "
+        "AND t.started_at IS NULL AND COALESCE(t.block_recurrences, 0) = 0 "
+        "AND t.block_kind IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM task_runs r WHERE r.task_id = t.id) "
+        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = t.id "
+        "AND e.kind IN ('decomposed', 'specified', 'block_loop_detected'))",
+        (task_id,),
+    ).fetchone() is not None
+
+
 def initial_task_state(
     conn: sqlite3.Connection, parents: tuple[str, ...], initial_status: str,
     triage: bool, tenant: Optional[str],
@@ -120,12 +137,7 @@ def decompose_triage_task(
         ).fetchone()
         if root_row is None or root_row["status"] != "triage":
             return None
-        # Dependency links alone do not imply lineage. The completion event is
-        # committed with the graph, and survives re-triage or unlinking.
-        if conn.execute(
-            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'decomposed' LIMIT 1",
-            (task_id,),
-        ).fetchone():
+        if not triage_intake_eligible(conn, task_id):
             return None
         child_ids = [
             _insert_decomposed_child(conn, task_id, root_row, child, author, now)

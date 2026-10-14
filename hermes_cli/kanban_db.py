@@ -111,7 +111,7 @@ VALID_INITIAL_STATUSES = {"running", "blocked"}
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 
-# Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
+# Same-reason block -> unblock -> re-block cycles before escalating on the existing blocked card.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
 BLOCK_RECURRENCE_LIMIT = 2
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
@@ -872,8 +872,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     block_kind           TEXT,
     -- Unblock-loop counter. Incremented each time a task is re-blocked for the
     -- same truly-blocked reason after having been unblocked. When it reaches
-    -- BLOCK_RECURRENCE_LIMIT the task is routed to ``triage`` instead of
-    -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
+    -- BLOCK_RECURRENCE_LIMIT the task stays blocked with a recovery escalation;
+    -- it must never re-enter automatic intake. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
     block_recurrences    INTEGER NOT NULL DEFAULT 0,
@@ -977,6 +977,16 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
+-- Short-lived delivery lease; task_events remain the obligation source of truth.
+CREATE TABLE IF NOT EXISTS kanban_followthrough_leases (
+    task_id       TEXT NOT NULL,
+    event_id      INTEGER NOT NULL,
+    lease_owner   TEXT NOT NULL,
+    lease_expires INTEGER NOT NULL,
+    PRIMARY KEY (task_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
@@ -986,6 +996,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
+CREATE INDEX IF NOT EXISTS idx_followthrough_leases_expires ON kanban_followthrough_leases(lease_expires);
 """
 
 
@@ -1032,6 +1043,83 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     from hermes_cli.profiles import normalize_profile_name
 
     return normalize_profile_name(assignee)
+
+
+class TaskSkillConfigurationError(ValueError):
+    def __init__(self, assignee, missing_skills, *, unavailable=False):
+        self.assignee = assignee or "(unassigned)"
+        self.missing_skills = list(missing_skills)
+        self.unavailable = unavailable
+        if unavailable:
+            message = f"Assignee profile '{self.assignee}' is unavailable"
+            if self.missing_skills:
+                message += "; requested skill(s): " + ", ".join(self.missing_skills)
+        else:
+            message = f"Unknown skill(s) for assignee '{self.assignee}': " + ", ".join(self.missing_skills)
+        super().__init__(message)
+
+
+def _validate_task_skills(assignee, skills, *, workspace=None) -> None:
+    requested = [str(name) for name in (skills or ()) if str(name)]
+    if not requested:
+        return
+    from hermes_cli.profiles import get_profile_dir, profile_exists
+    from agent.skill_utils import get_disabled_skill_names, iter_skill_index_files, parse_frontmatter, skill_matches_platform
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    if not assignee or not profile_exists(assignee):
+        raise TaskSkillConfigurationError(assignee, requested, unavailable=True)
+    try:
+        home = get_profile_dir(assignee).resolve(strict=True)
+    except OSError as exc:
+        raise TaskSkillConfigurationError(assignee, requested, unavailable=True) from exc
+    token = set_hermes_home_override(home)
+    try:
+        disabled = get_disabled_skill_names()
+        available = set()
+        root = home / "skills"
+        if root.is_dir():
+            for skill_md in iter_skill_index_files(root, "SKILL.md"):
+                try:
+                    resolved = skill_md.resolve(strict=True)
+                    resolved.relative_to(root.resolve(strict=True))
+                    relative_parts = skill_md.relative_to(root).parts[:-1]
+                    if any(part in {"references", "templates", "assets", "scripts"} for part in relative_parts):
+                        continue
+                    frontmatter, _ = parse_frontmatter(skill_md.read_text(encoding="utf-8-sig", errors="replace"))
+                except (OSError, RuntimeError, UnicodeError, ValueError):
+                    continue
+                name = str(frontmatter.get("name") or skill_md.parent.name)
+                relative = str(skill_md.parent.relative_to(root))
+                if name not in disabled and relative not in disabled and skill_matches_platform(frontmatter):
+                    available.update({name, relative, relative.replace("/", ":", 1)})
+        missing = [name for name in requested if name not in available]
+        if missing:
+            raise TaskSkillConfigurationError(assignee, missing)
+    finally:
+        reset_hermes_home_override(token)
+
+
+def _parse_stored_task_skills(raw) -> list[str]:
+    if raw is None:
+        return []
+    try:
+        value = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise TaskSkillConfigurationError("stored task", ["Malformed stored skills JSON"], unavailable=True) from exc
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise TaskSkillConfigurationError("stored task", ["Malformed stored skills JSON"], unavailable=True)
+    return value
+
+
+def _prevalidate_claim_skills(conn, task_id: str, status: str):
+    row = conn.execute(
+        "SELECT assignee, skills, workspace_kind, workspace_path FROM tasks WHERE id=? AND status=? AND claim_lock IS NULL",
+        (task_id, status),
+    ).fetchone()
+    if row is None:
+        return None
+    _validate_task_skills(row["assignee"], _parse_stored_task_skills(row["skills"]), workspace=row["workspace_path"])
+    return tuple(row[key] for key in ("assignee", "skills", "workspace_kind", "workspace_path"))
 
 
 def _resolve_project_link(
@@ -1205,6 +1293,8 @@ def create_task(
         board_default = _board_meta_for(board).get("default_workdir")
         if board_default:
             workspace_path = str(board_default)
+
+    _validate_task_skills(assignee, skills_list, workspace=workspace_path or project_repo)
 
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
@@ -2026,12 +2116,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
             if cur_status == "blocked" and _has_sticky_block(conn, task_id):
                 # Explicit human-intervention block; only ``unblock_task`` may exit it.
                 continue
-            parents = conn.execute(
-                "SELECT t.status FROM tasks t "
-                "JOIN task_links l ON l.parent_id = t.id "
-                "WHERE l.child_id = ?", (task_id,),
-            ).fetchall()
-            if all(p["status"] in ("done", "archived") for p in parents):
+            if _parents_satisfied(conn, task_id):
                 resume_status = _resume_status_from_events(conn, task_id)
                 if cur_status == "blocked":
                     # At the breaker limit, no auto-recovery (else block ->
@@ -2065,12 +2150,12 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 # --- Claim / complete / block ---
 
 def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return whether every direct parent is terminal for dependency gating."""
+    """Only successful completion satisfies a prerequisite; archival cancels it."""
     return conn.execute(
         "SELECT 1 FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
         "WHERE l.child_id = ? "
-        "AND p.status NOT IN ('done', 'archived') LIMIT 1", (task_id,),
+        "AND p.status != 'done' LIMIT 1", (task_id,),
     ).fetchone() is None
 
 
@@ -2147,7 +2232,22 @@ def claim_task(
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
+    validation = _prevalidate_claim_skills(conn, task_id, "ready")
+    if validation is None:
+        return None
     with write_txn(conn):
+        pin_row = conn.execute(
+            "SELECT assignee, skills, workspace_kind, workspace_path FROM tasks WHERE id=? AND status='ready' AND claim_lock IS NULL",
+            (task_id,),
+        ).fetchone()
+        if pin_row is None:
+            return None
+        if tuple(pin_row[key] for key in ("assignee", "skills", "workspace_kind", "workspace_path")) != validation:
+            raise TaskSkillConfigurationError(pin_row["assignee"], ["task skill context changed during claim"], unavailable=True)
+        from hermes_cli.kanban_worker_ownership import worker_conflict
+
+        if worker_conflict(conn, task_id):
+            return None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
@@ -2165,6 +2265,9 @@ def claim_task(
         run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
         if run_id is None:
             return None
+        from hermes_cli.infrastructure_reliability import maybe_enroll_task
+
+        maybe_enroll_task(conn, task_id)
         claimed = get_task(conn, task_id)
     _fire_task_hook("kanban_task_claimed", claimed, task_id, run_id)
     return claimed
@@ -2180,7 +2283,22 @@ def claim_review_task(
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
+    validation = _prevalidate_claim_skills(conn, task_id, "review")
+    if validation is None:
+        return None
     with write_txn(conn):
+        pin_row = conn.execute(
+            "SELECT assignee, skills, workspace_kind, workspace_path FROM tasks WHERE id=? AND status='review' AND claim_lock IS NULL",
+            (task_id,),
+        ).fetchone()
+        if pin_row is None:
+            return None
+        if tuple(pin_row[key] for key in ("assignee", "skills", "workspace_kind", "workspace_path")) != validation:
+            raise TaskSkillConfigurationError(pin_row["assignee"], ["task skill context changed during claim"], unavailable=True)
+        from hermes_cli.kanban_worker_ownership import worker_conflict
+
+        if worker_conflict(conn, task_id):
+            return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -2571,6 +2689,12 @@ class EmptyCompletionError(ValueError):
         )
 
 
+from hermes_cli.infrastructure_reliability import (
+    InfrastructureEvidenceError,
+    InfrastructureReliabilityError,
+)
+
+
 class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
@@ -2628,6 +2752,15 @@ def complete_task(
     auditable event. Approving a card out of ``review`` stays exempt.
     """
     now = int(time.time())
+    from hermes_cli.infrastructure_reliability import (
+        record_blocked,
+        validate_handoff as _validate_infra_handoff,
+    )
+
+    evidence_ok, evidence_reason = _validate_infra_handoff(conn, task_id)
+    if not evidence_ok:
+        record_blocked(conn, task_id, "completion", evidence_reason)
+        raise InfrastructureEvidenceError(evidence_reason)
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
@@ -2646,6 +2779,9 @@ def complete_task(
         # reopened while this task waited.
         if not _parents_satisfied(conn, task_id):
             return False
+        evidence_ok, evidence_reason = _validate_infra_handoff(conn, task_id)
+        if not evidence_ok:
+            raise InfrastructureEvidenceError(evidence_reason)
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
         trow = conn.execute(
@@ -3093,7 +3229,7 @@ def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
-    """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
+    """``running``/``ready`` -> ``blocked`` (or dependency-wait ``todo``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
     re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
     promote it into a context-free respawn. ``transient`` still counts
@@ -3194,7 +3330,8 @@ def _route_block(
     returned the task to the pool), so a stored ``block_kind`` equal to the
     incoming one means blocked -> unblocked -> re-block for the same cause
     (un-typed None compares equal to a prior un-typed block). At
-    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
+    ``BLOCK_RECURRENCE_LIMIT`` the task stays blocked and emits a recovery
+    escalation. Triage is new intake, not recovery or approval waiting.
     """
     payload = {"reason": reason, "kind": kind, "source_status": source_status}
     if kind == "dependency":
@@ -3204,7 +3341,7 @@ def _route_block(
     payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
     if recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT
-        return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
+        return "blocked", "block_loop_detected", set_sql, (kind, recurrences), payload
     return "blocked", "blocked", set_sql, (kind, recurrences), payload
 
 
@@ -3249,6 +3386,16 @@ def request_review(
     def _ret(ok: bool, reason: Optional[str] = None):
         return (ok, reason) if with_reason else ok
 
+    from hermes_cli.infrastructure_reliability import (
+        record_blocked,
+        validate_handoff as _validate_infra_handoff,
+    )
+
+    evidence_ok, evidence_reason = _validate_infra_handoff(conn, task_id)
+    if not evidence_ok:
+        record_blocked(conn, task_id, "request_review", evidence_reason)
+        return _ret(False, evidence_reason)
+
     summary = redact_review_value(summary)
     metadata = redact_review_value(metadata)
     # Declared (metadata["artifacts"]) and prose-referenced files
@@ -3263,6 +3410,9 @@ def request_review(
         with write_txn(conn):
             if not _parents_satisfied(conn, task_id):
                 return _ret(False, "parent dependencies are not satisfied")
+            evidence_ok, evidence_reason = _validate_infra_handoff(conn, task_id)
+            if not evidence_ok:
+                return _ret(False, evidence_reason)
             trow = conn.execute(
                 "SELECT assignee, status, claim_lock, current_run_id, worker_pid, "
                 "worker_started_at FROM tasks WHERE id = ?", (task_id,),
@@ -3278,15 +3428,18 @@ def request_review(
                     "(worker ownership) or force=True (explicit operator "
                     "override) instead of clearing the live run's claim",
                 )
+            explicit_reviewer = reviewer is not None
+            review_route = "explicit"
             if reviewer is None:
                 reviewer = _prior_reviewer(conn, task_id)
-                if reviewer is False:
-                    return _ret(
-                        False, "re-review has no durable reviewer provenance (the "
-                        "latest changes_requested event is missing or "
-                        "malformed); pass reviewer= explicitly",
-                    )
-            reviewer = _canonical_assignee(reviewer)
+                if isinstance(reviewer, str) and reviewer.strip():
+                    review_route = "prior_reviewer"
+                elif reviewer is False:
+                    reviewer = None
+            try:
+                reviewer = _canonical_assignee(reviewer)
+            except (TypeError, ValueError) as exc:
+                return _ret(False, f"invalid reviewer profile: {exc}")
             # The actor is the run that did the work. ``assignee`` is the actor
             # only while a worker holds the card; on a never-claimed card it is
             # whoever the operator assigned -- possibly the reviewer itself,
@@ -3304,10 +3457,24 @@ def request_review(
                 implementer = arow["profile"] if arow else None
             if implementer is None and trow["assignee"] != reviewer:
                 implementer = trow["assignee"]
-            assignee_sql = ", assignee = ?" if reviewer is not None else ""
+            try:
+                from hermes_cli.profiles import profile_exists
+            except Exception:
+                profile_exists = lambda _name: False
+            if explicit_reviewer and (not reviewer or not profile_exists(reviewer)):
+                return _ret(False, f"reviewer profile '{reviewer}' does not exist")
+            if not explicit_reviewer and (not reviewer or not profile_exists(reviewer)):
+                try:
+                    reviewer = _canonical_assignee(implementer)
+                except (TypeError, ValueError) as exc:
+                    return _ret(False, f"current implementer is not a valid profile: {exc}")
+                if not profile_exists(reviewer):
+                    return _ret(False, f"current implementer profile '{reviewer}' does not exist")
+                review_route = "same_profile_fallback"
+            assignee_sql = ", assignee = ?"
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[Any, ...] = (
-                *(() if reviewer is None else (reviewer,)), task_id,
+                reviewer, task_id,
                 *(() if expected_run_id is None else (int(expected_run_id),)),
             )
             cur = conn.execute(
@@ -3340,6 +3507,8 @@ def request_review(
                 "summary": _first_line(summary, 400) or None,
                 "implementer": implementer,
                 "reviewer": reviewer,
+                "review_route": review_route,
+                "same_profile_fallback": review_route == "same_profile_fallback",
             }
             staged = _cleaned_artifact_paths(metadata)
             if staged:
@@ -3712,7 +3881,8 @@ def specify_triage_task(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),
         ).fetchone()
-        if existing is None:
+        from hermes_cli.kanban_db_graph import triage_intake_eligible
+        if existing is None or not triage_intake_eligible(conn, task_id):
             return False
         sets: list[str] = ["status = 'todo'"]
         params: list[Any] = []
@@ -3793,8 +3963,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
         termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
         with write_txn(conn):
             _append_event(conn, task_id, "archive_worker_termination", termination, run_id=run_id)
-    # ``archived`` parents no longer block children; promote them now.
-    recompute_ready(conn)
+    # Archival is cancellation, not successful prerequisite completion.
     # Reap the workspace on archive too (never-completed tasks kept it forever).
     _cleanup_workspace(conn, task_id)
     return True
@@ -3852,6 +4021,11 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
     _ctx_comments(lines, list_comments(conn, task_id), now)
+    from hermes_cli.infrastructure_reliability import worker_context as _infra_context
+
+    infra_lines = _infra_context(conn, task_id)
+    if infra_lines:
+        lines.extend(["", infra_lines])
     return "\n".join(lines).rstrip() + "\n"
 
 

@@ -11,7 +11,7 @@ forever. The fix gives ``block_task`` a typed ``kind`` and a persistent
   and the block is recorded as ``needs_input`` (sticky, loop-counted).
 * ``needs_input`` / ``capability`` / un-typed blocks land in ``blocked``;
   each same-cause re-block after an unblock increments ``block_recurrences``,
-  and at ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
+  and at ``BLOCK_RECURRENCE_LIMIT`` the task stays blocked and emits a recovery escalation.
 * ``unblock_task`` deliberately does NOT reset ``block_recurrences`` (the
   amnesia that let the loop run unbounded).
 * A successful ``complete_task`` resets the loop memory.
@@ -120,7 +120,7 @@ def test_dependency_block_with_terminal_parents_parks_then_escalates(
     satisfied by ``recompute_ready``: it must park in ``blocked`` as
     ``needs_input`` (no ``dependency_wait``, no re-promotion), say so on the
     CLI, and count toward the loop breaker so a re-block after an unblock
-    reaches ``triage``."""
+    stays blocked for reconciliation rather than re-entering intake."""
     with kbc.connect_closing() as conn:
         parent = kb.create_task(conn, title="already-done-parent", assignee="worker")
         with kb.write_txn(conn):
@@ -145,7 +145,7 @@ def test_dependency_block_with_terminal_parents_parks_then_escalates(
         assert kb.unblock_task(conn, child)
         assert kb.claim_task(conn, child, claimer="worker") is not None
         assert kb.block_task(conn, child, reason="still waiting", kind="dependency")
-        assert kb.get_task(conn, child).status == "triage"
+        assert kb.get_task(conn, child).status == "blocked"
         loop = [e for e in kb.list_events(conn, child) if e.kind == "block_loop_detected"][-1].payload
         assert loop["recurrences"] == kb.BLOCK_RECURRENCE_LIMIT
 

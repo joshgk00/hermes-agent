@@ -36,6 +36,7 @@ class _Adapter:
     def __init__(self, approval_result: SendResult) -> None:
         self._approval_result = approval_result
         self.text_sends: list[str] = []
+        self.approval_kwargs: dict[str, Any] = {}
 
     def pause_typing_for_chat(self, chat_id: str) -> None:
         return None
@@ -44,6 +45,7 @@ class _Adapter:
         return None
 
     async def send_exec_approval(self, *a: Any, **k: Any) -> SendResult:
+        self.approval_kwargs = k
         return self._approval_result
 
     async def send(self, chat_id: str, message: str, **k: Any) -> SendResult:
@@ -74,7 +76,12 @@ def _runner(adapter: _Adapter):
     return runner
 
 
-APPROVAL = {"command": "rm -rf /", "description": "danger", "pattern_key": "k"}
+APPROVAL = {
+    "command": "computer_use: click element 7",
+    "description": "Allow computer_use to perform `click`?",
+    "pattern_key": "cua:click:background",
+    "request_id": "request-1",
+}
 
 
 def test_exec_approval_decline_does_not_send_the_text_fallback():
@@ -91,6 +98,7 @@ def test_exec_approval_decline_does_not_send_the_text_fallback():
         runner._approval_notify_sync(dict(APPROVAL))
 
     assert adapter.text_sends == []
+    assert adapter.approval_kwargs["request_id"] == "request-1"
 
 
 def test_exec_approval_ORDINARY_failure_still_falls_back_to_text():
@@ -101,7 +109,8 @@ def test_exec_approval_ORDINARY_failure_still_falls_back_to_text():
     runner._approval_notify_sync(dict(APPROVAL))
 
     assert len(adapter.text_sends) == 1
-    assert "rm -rf /" in adapter.text_sends[0]
+    assert "computer_use: click element 7" in adapter.text_sends[0]
+    assert adapter.approval_kwargs["request_id"] == "request-1"
 
 
 # ── slash confirm ───────────────────────────────────────────────────────────

@@ -418,6 +418,28 @@ def test_background_with_notify_does_not_emit_hint(monkeypatch, tmp_path):
     assert result.get("notify_on_complete") is True
 
 
+def test_background_ringer_run_returns_tracking_and_remains_allowed(monkeypatch, tmp_path):
+    tt = _silent_bg_harness(monkeypatch, tmp_path)
+    try:
+        result = json.loads(tt.terminal_tool(
+            command=(
+                "python3.12 /Users/slaughterassistant/ringer/ringer.py run "
+                "/tmp/remediation-3-debian-manifest.json --verified "
+                "--identity josh-hermes"
+            ),
+            background=True,
+            timeout=5000,
+            notify_on_complete=True,
+        ))
+    finally:
+        tt._active_environments.pop("default", None)
+        tt._last_activity.pop("default", None)
+    assert result["session_id"] == "proc_silent_test"
+    assert result["pid"] == 4242
+    assert result["notify_on_complete"] is True
+    assert result["error"] is None
+
+
 def test_foreground_command_does_not_emit_hint(monkeypatch, tmp_path):
     """Hint only applies to background processes — foreground returns its
     result synchronously and the agent always sees the outcome."""

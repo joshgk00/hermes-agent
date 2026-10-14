@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -610,7 +611,11 @@ def heartbeat_worker(
     return True
 
 
-def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
+def enforce_max_runtime(
+    conn: sqlite3.Connection, *, signal_fn=None,
+    progress_grace_seconds: int = 0,
+    hard_ceiling_multiplier: float = 1.0,
+) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
     SIGTERM, short grace, then SIGKILL. Emits ``timed_out`` and restores the
@@ -621,11 +626,20 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     timed_out: list[str] = []
     now = int(time.time())
     host_prefix = _kb._host_prefix()
+    try:
+        progress_grace_seconds = max(0, min(int(progress_grace_seconds), 86400))
+    except (TypeError, ValueError):
+        progress_grace_seconds = 0
+    try:
+        hard_ceiling_multiplier = max(1.0, min(float(hard_ceiling_multiplier), 10.0))
+    except (TypeError, ValueError):
+        hard_ceiling_multiplier = 1.0
 
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
-        "       t.max_runtime_seconds, t.claim_lock "
+        "       t.max_runtime_seconds, t.claim_lock, "
+        "       COALESCE(r.last_heartbeat_at, t.last_heartbeat_at) AS last_heartbeat_at "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
@@ -644,6 +658,16 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never kill
         limit = int(row["max_runtime_seconds"])
         if elapsed < limit:
+            continue
+        hard_ceiling = max(limit, int(limit * hard_ceiling_multiplier))
+        heartbeat = row["last_heartbeat_at"]
+        if (
+            progress_grace_seconds > 0
+            and hard_ceiling > limit
+            and elapsed < hard_ceiling
+            and heartbeat is not None
+            and now - int(heartbeat) <= progress_grace_seconds
+        ):
             continue
 
         pid = int(row["worker_pid"])
@@ -1350,6 +1374,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    expected_run_id: Optional[int] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1378,6 +1403,10 @@ def _record_task_failure(
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if row is None:
+            return False
+        if expected_run_id is not None and (
+            row["current_run_id"] != expected_run_id or row["status"] != "running"
+        ):
             return False
         retry_status = (
             _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
@@ -1618,9 +1647,27 @@ def dispatch_profile_allowlist_summary() -> str:
             "profile, or the config could not be read — omit the key to allow any)")
 
 
+def _review_implementer_fallback(conn, task_id: str, profile_exists_fn) -> Optional[str]:
+    """Resolve an existing implementer for a legacy unknown-reviewer row."""
+    event_row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? "
+        "AND kind = 'review_requested' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if not event_row or not event_row["payload"]:
+        return None
+    try:
+        payload = json.loads(event_row["payload"])
+        candidate = payload.get("implementer") if isinstance(payload, dict) else None
+        candidate = _kb._canonical_assignee(candidate)
+        return candidate if profile_exists_fn(candidate) else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     rows = conn.execute(
-        "SELECT DISTINCT assignee FROM tasks "
+        "SELECT id, assignee FROM tasks "
         "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
         (status,),
     ).fetchall()
@@ -1630,7 +1677,11 @@ def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     if profile_exists is None:
         # Can't introspect — assume spawnable, preserve legacy behavior.
         return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    return any(
+        profile_exists(row["assignee"])
+        or (status == "review" and _review_implementer_fallback(conn, row["id"], profile_exists))
+        for row in rows
+    )
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -1821,6 +1872,8 @@ def dispatch_once(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    runtime_progress_grace_seconds: int = 0,
+    runtime_hard_ceiling_multiplier: float = 1.0,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -1844,6 +1897,8 @@ def dispatch_once(
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
+            runtime_progress_grace_seconds=runtime_progress_grace_seconds,
+            runtime_hard_ceiling_multiplier=runtime_hard_ceiling_multiplier,
         )
 
     try:
@@ -1953,7 +2008,23 @@ def _dispatch_lane_task(
         _count_spawn(assignee)
         return True
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
-    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
+    try:
+        claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
+    except _kb.TaskSkillConfigurationError as exc:
+        with _kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='blocked', claim_lock=NULL, claim_expires=NULL, worker_pid=NULL, block_kind='capability', last_failure_error=? WHERE id=?",
+                (str(exc)[:500], task_id),
+            )
+            payload = {"assignee": exc.assignee, "missing_skills": exc.missing_skills,
+                       "error": str(exc)[:500], "non_retryable": True}
+            _kb._append_event(conn, task_id, "task_configuration_defect", payload)
+            _kb._append_event(conn, task_id, "blocked", {
+                **payload, "reason": str(exc)[:500], "block_kind": "capability",
+                "configuration_defect": True,
+            })
+        result.auto_blocked.append(task_id)
+        return False
     if claimed is None:
         return False
     try:
@@ -2015,6 +2086,8 @@ def _run_reclaim_phase(
     failure_limit: int,
     reconcile_orphans: bool,
     board: Optional[str] = None,
+    runtime_progress_grace_seconds: int = 0,
+    runtime_hard_ceiling_multiplier: float = 1.0,
 ) -> None:
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
@@ -2028,7 +2101,11 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
-    result.timed_out = enforce_max_runtime(conn)
+    result.timed_out = enforce_max_runtime(
+        conn,
+        progress_grace_seconds=runtime_progress_grace_seconds,
+        hard_ceiling_multiplier=runtime_hard_ceiling_multiplier,
+    )
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 
@@ -2126,7 +2203,9 @@ def _any_spawnable_review(
         if not assignee:
             continue
         if profile_exists is not None and not profile_exists(assignee):
-            continue
+            assignee = _review_implementer_fallback(conn, row["id"], profile_exists)
+            if assignee is None:
+                continue
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
@@ -2166,6 +2245,8 @@ def _dispatch_once_locked(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    runtime_progress_grace_seconds: int = 0,
+    runtime_hard_ceiling_multiplier: float = 1.0,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -2176,6 +2257,8 @@ def _dispatch_once_locked(
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
+        runtime_progress_grace_seconds=runtime_progress_grace_seconds,
+        runtime_hard_ceiling_multiplier=runtime_hard_ceiling_multiplier,
     )
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
@@ -2187,6 +2270,7 @@ def _dispatch_once_locked(
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
+
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
@@ -2242,10 +2326,32 @@ def _dispatch_once_locked(
     for row in review_rows:
         if spawn_budget is not None and spawned >= spawn_budget:
             break
-        if not row["assignee"]:
+        row_assignee = row["assignee"]
+        if not row_assignee:
             result.skipped_unassigned.append(row["id"])
             continue
-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
+        profile_exists = _profile_exists_fn()
+        if profile_exists is not None and not profile_exists(row_assignee):
+            fallback = _review_implementer_fallback(conn, row["id"], profile_exists)
+            if fallback is None:
+                result.skipped_nonspawnable.append(row["id"])
+                continue
+            if not dry_run:
+                with _kb.write_txn(conn):
+                    repaired = conn.execute(
+                        "UPDATE tasks SET assignee = ? WHERE id = ? AND status = 'review' "
+                        "AND claim_lock IS NULL AND assignee = ?",
+                        (fallback, row["id"], row_assignee),
+                    )
+                    if repaired.rowcount != 1:
+                        continue
+                    _kb._append_event(conn, row["id"], "review_reassigned", {
+                        "reviewer": fallback,
+                        "review_route": "same_profile_fallback",
+                        "reason": "unknown reviewer profile",
+                    })
+            row_assignee = fallback
+        if _dispatch_lane_task(conn, row, row_assignee, result, lane="review", **lane_kwargs):
             spawned += 1
     return result
 
@@ -2511,6 +2617,18 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     ).argv
 
 
+_INFRA_WORKER_RUNTIME_ENV = frozenset({
+    "HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "CONDA_DEFAULT_ENV",
+    "PYTHONPATH",
+    "PYTHONNOUSERSITE", "PYTHONUNBUFFERED", "PYTHONUTF8", "PYTHONIOENCODING",
+    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "HERMES_BIN",
+})
+
+
 def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
@@ -2531,7 +2649,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
 
     from agent.secret_scope import is_multiplex_active
     from hermes_cli.kanban_worker_env import worker_client_env
-    from terminal_backends.local import _is_routed_home, build_subprocess_env
+    from terminal_backends.local import _is_routed_home, build_subprocess_env, strip_launch_profile_env
 
     try:
         profile_home = resolve_profile_env(profile_arg)
@@ -2554,6 +2672,15 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
             scrub_secrets=is_multiplex_active() or routed,
             inherit_profile_home=True,
         )
+    from hermes_cli import kanban_db_connect
+    from hermes_cli.infrastructure_reliability import is_enrolled
+
+    with kanban_db_connect.connect_closing(board=board) as conn:
+        enrolled = is_enrolled(conn, task.id)
+    infra_runtime_env = (
+        {key: value for key, value in env.items() if key in _INFRA_WORKER_RUNTIME_ENV}
+        if enrolled else None
+    )
     # For another profile, host plumbing only: a gateway the client cold-starts gets this env plus the
     # assignee's secrets, which replace values but never remove one (kanban_worker_env).
     if routed:
@@ -2568,6 +2695,14 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # without it the child's get_hermes_home() falls back to the DEFAULT
     # profile root because `hermes -p` applies its override before
     # hermes_constants is imported.
+    if profile_home:
+        # A multiplexer dispatching for another profile must not hand it the launch
+        # profile's .env settings / TERMINAL_* policy — a standalone dispatcher never would.
+        strip_launch_profile_env(env, profile_home)
+    if infra_runtime_env is not None:
+        # Infrastructure workers get only the fixed runtime allowlist captured
+        # before profile-residue stripping; task/profile routing is rebuilt below.
+        env = infra_runtime_env
     if profile_home:
         env["HERMES_HOME"] = profile_home
     if task.tenant:

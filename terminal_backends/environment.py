@@ -457,7 +457,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         chain = [self._task_snapshot_path(t) for t in _shell_state_chain.get()]
         return [*chain, self._snapshot_path] if chain else [self._snapshot_path]
 
-    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
+    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False, emit_cwd: bool = True) -> str:
         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers.
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
         own, *seed_paths = self._shell_state_paths()
@@ -467,6 +467,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             passthrough_names=self._snapshot_excluded_passthrough_names(),
             snapshot_ready=self._snapshot_ready,
             persist_env=self._persist_env,
+            emit_cwd=emit_cwd,
             pipe_marker=self._pipe_marker,
             seed_snaps=seeds,
             cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
@@ -601,6 +602,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         rendered = output.render()
         result = self._finalize_wait_result(output, rendered, proc.returncode)
         if stdin_errors := getattr(proc, "_hermes_stdin_errors", None):
+            if getattr(proc, "_hermes_protected_output", False):
+                result["stdin_error"] = "protected stdin write failed"
+                return result
             result["stdin_error"] = err = str(stdin_errors[0])
             result["output"] = rendered + f"\n[stdin write failed: {err}]"
         return result
@@ -692,7 +696,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
         yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None,
-        allow_cwd_fallback: bool = False) -> dict:
+        allow_cwd_fallback: bool = False,
+        protected_output: bool = False) -> dict:
         """Execute a command, return {"output": str, "returncode": int}. ``bounded_capture=True``
         caps retention at ``tool_output.max_bytes`` WHILE draining; only the foreground terminal
         tool may set it — internal full-fidelity consumers (file-op ``cat`` reads feeding the
@@ -710,6 +715,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         instead (exit 126), because a file op's relative path would silently resolve against the
         ancestor and read or write a different file.
         """
+        if protected_output and (not self.is_local or self._stdin_mode != "pipe" or yield_handler is not None):
+            raise ValueError("Protected output requires a local pipe without yield")
         self._before_execute()
 
         exec_command, sudo_stdin = self._prepare_command(command)
@@ -732,7 +739,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             exec_command = self._embed_stdin_heredoc(exec_command, effective_stdin)
             effective_stdin = None
 
-        wrapped = self._wrap_command(exec_command, effective_cwd, cwd_fallback=allow_cwd_fallback)
+        wrapped = self._wrap_command(exec_command, effective_cwd, cwd_fallback=allow_cwd_fallback,
+                                     **({"emit_cwd": False} if protected_output else {}))
 
         # Login shell if the snapshot failed (so the user's profile still
         # loads), unless login itself is broken — then non-login is the only path.
@@ -757,6 +765,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 spawned = self._run_bash(wrapped, login=login, timeout=effective_timeout, stdin_data=effective_stdin)
             finally:
                 kill_mode = _leave_foreground_spawn(self, spawned, entered_epoch)
+            if protected_output and spawned is not None:
+                spawned._hermes_protected_output = True
             proc_holder.append(spawned)
             try:
                 if kill_mode == "force":  # the hard-exit kill may have stopped waiting for us before we registered

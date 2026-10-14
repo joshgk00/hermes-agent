@@ -337,7 +337,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     def _setup_stream_consumer(self, platform_key):
         ctx = self._ctx
-        if ctx.mute_notification_reply:
+        if ctx.quiet_progress or ctx.mute_notification_reply:
             return None, None, None, False
         stream_consumer = None
         # The streaming-TTS consumer is created on the outer loop thread before run_sync launches;
@@ -483,7 +483,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.run import render_notice_line
         from gateway.warning_notifications import is_diagnostic_notice, render_notification
         from gateway.bot_peer_notices import automatic_notices_allowed
-        if self._ctx.mute_notification_reply or not self._status_live() or not automatic_notices_allowed(self._ctx.source):
+        if (self._ctx.quiet_progress or self._ctx.mute_notification_reply or not self._status_live()
+                or not automatic_notices_allowed(self._ctx.source)):
             return
         # A usage-window limit line repeats the turn's own reply, which carries the sentence and the
         # switch button (a chat message cannot be cleared, so it would only pile up). The 90% heads-up
@@ -529,7 +530,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 if live is not None:
                     live.event_stream.publish(session_id, {"text": str(message)}, event_type="review.summary")
                 return
-            if self._status_live():
+            if not ctx.quiet_progress and self._status_live():
                 self._send_status_text(
                     message,
                     _interim_metadata(_non_conversational_metadata(ctx._status_thread_metadata, platform=ctx.source.platform)),
@@ -558,7 +559,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     time.sleep(0.05)
                 deliver(message)
                 return
-            if not self._status_live():
+            if ctx.quiet_progress or not self._status_live():
                 return
             if not release_evt.is_set():
                 with pending_lock:
@@ -653,7 +654,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
         agent.thinking_progress = ctx._thinking_enabled
-        if ctx.mute_notification_reply:
+        if ctx.quiet_progress or ctx.mute_notification_reply:
             # Controls and operational event/step callbacks remain wired. These
             # presentation callbacks are rebound on every next turn.
             agent.tool_progress_callback = None
@@ -778,6 +779,23 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             chat_id=ctx._status_chat_id, question=question, choices=choices, clarify_id=clarify_id,
             session_key=session_key, metadata=ctx._status_thread_metadata,
         )
+        if getattr(getattr(ctx, "source", None), "platform", None) == Platform.MATTERMOST and choices:
+            # Only an explicit clarify invocation can create a reply-linked card. This
+            # metadata never comes from a user message or from final-answer text.
+            send_kwargs["metadata"] = {
+                **(ctx._status_thread_metadata or {}),
+                "_mattermost_choice": {
+                    "user_id": ctx.source.user_id,
+                    "session_id": ctx.session_id,
+                    "route_incarnation": ctx.route_incarnation,
+                    "origin_post_id": ctx.event_message_id,
+                    "origin_owner": (ctx.persist_user_display_metadata or {}).get("gateway_input_owner"),
+                    "thread_id": ctx.source.thread_id,
+                    "profile": ctx.source.profile,
+                    "home": str(self._runner._resolve_profile_home_for_source(ctx.source)),
+                    "multi_select": bool(multi_select),
+                },
+            }
 
         def _text_fallback():
             """Schedule the plain-text prompt when the native card cannot render; None = no such path."""
@@ -875,12 +893,20 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
             try:
+                prompt_kwargs = {
+                    "chat_id": ctx._status_chat_id,
+                    "command": cmd,
+                    "session_key": ctx.session_key or "",
+                    "description": desc,
+                    "metadata": ctx._status_thread_metadata,
+                    **flags,
+                }
+                # Third-party adapters may implement the older duck-typed signature. Keep them
+                # compatible while in-tree BasePlatformAdapter prompts gain exact request binding.
+                if _accepts_keyword(adapter.send_exec_approval, "request_id"):
+                    prompt_kwargs["request_id"] = approval_data.get("request_id")
                 fut = self._schedule(
-                    adapter.send_exec_approval(
-                        chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
-                        description=desc, metadata=ctx._status_thread_metadata,
-                        request_id=approval_data.get("request_id"), **flags,
-                    ),
+                    adapter.send_exec_approval(**prompt_kwargs),
                     "send_exec_approval scheduling error",
                 )
                 if fut is None:

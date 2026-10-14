@@ -926,7 +926,7 @@ def _handle_request_review(args: dict, **kw) -> str:
         # A non-profile reviewer would park the card in `review` on an assignee
         # the dispatcher can never spawn (#106163).
         _check(profile_exists(reviewer),
-               f"reviewer profile {reviewer!r} is not installed. "
+               f"reviewer profile {reviewer!r} does not exist. "
                f"Installed profiles: {', '.join(list_profile_names())}")
     with _board(args.get("board")) as (kb, conn):
         _goal_gate("kanban_request_review", kb.get_task(conn, tid), tid, summary)
@@ -945,7 +945,16 @@ def _handle_request_review(args: dict, **kw) -> str:
                 f"kanban_request_review with the same handoff.")
         _check(ok, f"could not request review for {tid}: "
                    f"{fail_reason or 'unknown id or not in running/ready'}")
-        return _ok_landed(kb, conn, tid, "review")
+        landed = kb.get_task(conn, tid)
+        review_event = next(
+            (event for event in reversed(kb.list_events(conn, tid)) if event.kind == "review_requested"),
+            None,
+        )
+        return _ok_landed(
+            kb, conn, tid, "review",
+            reviewer=landed.assignee if landed else None,
+            review_route=(review_event.payload or {}).get("review_route") if review_event else None,
+        )
 
 
 @_kanban_handler("kanban_request_changes")
@@ -1167,7 +1176,9 @@ def _handle_create(args: dict, **kw) -> str:
             if (workspace_kind is None and workspace_path is None) or same_dir_workspace(
                     workspace_kind, workspace_path, self_task.workspace_kind, self_task.workspace_path):
                 project_id, project_source_task_id = self_task.project_id, self_task.id
-        new_tid = kb.create_task(
+        from hermes_cli import kanban_followthrough as _ft
+
+        new_tid = _ft.create_task(
             conn, title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),
             assignee=str(assignee),
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),

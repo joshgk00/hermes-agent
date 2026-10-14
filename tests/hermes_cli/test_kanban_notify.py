@@ -19,6 +19,10 @@ def kanban_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for profile in ("builder", "reviewer"):
+        profile_home = home / "profiles" / profile
+        profile_home.mkdir(parents=True)
+        (profile_home / "profile.yaml").write_text("{}\n", encoding="utf-8")
     # Allow the kanban notifier path-validator to upload artifacts the
     # tests write under ``tmp_path``. Without this, every artifact-delivery
     # test silently drops files because ``tmp_path`` isn't inside the
@@ -848,6 +852,9 @@ async def test_notifier_uploads_review_handoff_artifacts(kanban_home, tmp_path, 
     from gateway.config import Platform
 
     monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    worker_home = kanban_home / "profiles" / "worker1"
+    worker_home.mkdir(parents=True)
+    (worker_home / "profile.yaml").write_text("{}\n", encoding="utf-8")
 
     conn = kbc.connect()
     try:
