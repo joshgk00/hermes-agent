@@ -19,6 +19,7 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 ``terminal_tool_result`` (foreground result post-processing).
 """
 
+from hermes_cli import infrastructure_reliability_evidence
 import json
 import logging
 import os
@@ -1768,7 +1769,7 @@ def _infra_finalize(command: str, env_type: str, state: dict, result_json: str) 
         from hermes_cli import kanban_db_connect
 
         with kanban_db_connect.connect_closing() as conn:
-            evidence = infra.record_terminal_result(
+            evidence = infrastructure_reliability_evidence.record_terminal_result(
                 conn,
                 state["task_id"],
                 command=command,
@@ -1788,9 +1789,10 @@ def _infra_finalize(command: str, env_type: str, state: dict, result_json: str) 
             }
         return json.dumps(result, ensure_ascii=False)
     except Exception as exc:
+        logger.exception("Infrastructure evidence finalization failed")
         try:
             result = json.loads(result_json)
-        except Exception:
+        except (ValueError, TypeError):
             result = {"output": "", "exit_code": 1}
         result["infrastructure_evidence"] = {
             "status": "unknown",
@@ -2033,7 +2035,7 @@ def terminal_tool(
                         _protected_stdin_provider, dict(infra_state, command=command),
                         env=env, env_type=env_type, background=background, pty=pty,
                         promoted=plan.promoted_from_foreground_timeout)
-                except Exception:
+                except Exception:  # health: allow BLE001 -- provider exceptions may contain the protected value; no logs
                     # Provider exceptions can contain the protected value, including validation errors.
                     raise _Rejected(_error_json(
                         "Protected input unavailable or invalid; no command launched or attempt consumed",

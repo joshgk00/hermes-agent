@@ -25,12 +25,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shlex
 import time
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
+from hermes_cli import infrastructure_reliability_policy
+from hermes_cli import infrastructure_reliability_commands
+from hermes_cli import infrastructure_reliability_evidence
+from hermes_cli import infrastructure_reliability_approval_helpers
+
+logger = logging.getLogger(__name__)
 
 EVENT_ENROLLED = "infra_reliability_enrolled"
 EVENT_PREPARED = "infra_action_prepared"
@@ -158,7 +165,7 @@ def _redact(value: Any) -> str:
         from agent.redact import redact_sensitive_text
 
         return redact_sensitive_text(str(value), force=True)[:_MAX_NOTE_CHARS]
-    except Exception:
+    except Exception:  # health: allow BLE001 -- redaction failures may contain the secret; fail closed without logging
         return "<redacted>"
 
 
@@ -277,293 +284,6 @@ def _raw_config() -> dict[str, Any]:
     return dict(section)
 
 
-def _parse_cutoff(raw: Any) -> int:
-    if raw is None or raw == "":
-        return 0
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return int(raw)
-    text = str(raw).strip().replace("Z", "+00:00")
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise InfrastructureReliabilityError(
-            "kanban.infrastructure_reliability.adoption_cutoff must be an "
-            "ISO-8601 timestamp or a unix epoch integer"
-        ) from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return int(parsed.timestamp())
-
-
-def _norm_argv(raw: Any) -> list[str]:
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        try:
-            return shlex.split(raw)
-        except ValueError as exc:
-            raise InfrastructureReliabilityError(
-                f"command prefix {raw!r} is not parseable as argv"
-            ) from exc
-    if isinstance(raw, (list, tuple)):
-        return [str(part) for part in raw]
-    raise InfrastructureReliabilityError(
-        "a command prefix must be a string or a list of argv tokens"
-    )
-
-
-def _norm_spec(raw: Any) -> dict[str, Any]:
-    """Normalize one command spec.
-
-    A spec is an argv prefix, optionally with a remote-command constraint for
-    an SSH alias whose account runs a forced command.  ``remote.exact`` matches
-    the exact ``SSH_ORIGINAL_COMMAND`` string the far side will see;
-    ``remote.prefix`` matches its leading argv tokens.
-
-    ``remote.args_equal_prepared`` binds individual remote argv positions to
-    prepared-action fields.  A broker verb that takes an operation id is only
-    admitted for the id this task actually prepared, so one operation's receipt
-    can never stand in for another's.
-    """
-    if isinstance(raw, (str, list, tuple)):
-        return {
-            "argv": _norm_argv(raw),
-            "remote": None,
-            "exact": False,
-            "max_args": None,
-        }
-    if not isinstance(raw, Mapping):
-        raise InfrastructureReliabilityError(
-            "a command spec must be a string, list, or mapping"
-        )
-    argv = _norm_argv(raw.get("argv"))
-    if not argv:
-        raise InfrastructureReliabilityError(
-            "a command spec needs a non-empty argv prefix"
-        )
-    remote_raw = raw.get("remote")
-    remote: Optional[dict[str, Any]] = None
-    if remote_raw is not None:
-        if not isinstance(remote_raw, Mapping):
-            raise InfrastructureReliabilityError(
-                "command spec 'remote' must be a mapping"
-            )
-        exact = remote_raw.get("exact")
-        prefix = _norm_argv(remote_raw.get("prefix"))
-        if exact is None and not prefix:
-            raise InfrastructureReliabilityError(
-                "command spec 'remote' needs either 'exact' or 'prefix'"
-            )
-        bindings_raw = remote_raw.get("args_equal_prepared") or {}
-        if not isinstance(bindings_raw, Mapping):
-            raise InfrastructureReliabilityError(
-                "command spec 'remote.args_equal_prepared' must map an argv index "
-                "to a prepared-action field"
-            )
-        bindings: dict[int, str] = {}
-        for index, field in bindings_raw.items():
-            try:
-                position = int(index)
-            except (TypeError, ValueError) as exc:
-                raise InfrastructureReliabilityError(
-                    "each args_equal_prepared key must be a remote argv index"
-                ) from exc
-            if position < 0:
-                raise InfrastructureReliabilityError(
-                    "an args_equal_prepared index cannot be negative"
-                )
-            if str(field) not in _PREPARED_FIELDS:
-                raise InfrastructureReliabilityError(
-                    "args_equal_prepared must name "
-                    + ", ".join(sorted(_PREPARED_FIELDS))
-                )
-            bindings[position] = str(field)
-        if bindings and exact is not None:
-            raise InfrastructureReliabilityError(
-                "a command spec with 'remote.exact' takes no arguments, so "
-                "args_equal_prepared has nothing to bind"
-            )
-        remote = {
-            "exact": None if exact is None else str(exact),
-            "prefix": prefix,
-            "max_args": (
-                None
-                if remote_raw.get("max_args") is None
-                else int(remote_raw["max_args"])
-            ),
-            "args_equal_prepared": bindings,
-        }
-    return {
-        "argv": argv,
-        "remote": remote,
-        "exact": bool(raw.get("exact", False)),
-        "max_args": None if raw.get("max_args") is None else int(raw["max_args"]),
-    }
-
-
-def _norm_assertions(raw: Any) -> list[dict[str, Any]]:
-    if raw is None:
-        return []
-    if not isinstance(raw, (list, tuple)):
-        raise InfrastructureReliabilityError("assert_json must be a list of assertions")
-    out: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, Mapping) or not item.get("path"):
-            raise InfrastructureReliabilityError(
-                "each assert_json entry needs a 'path'"
-            )
-        entry: dict[str, Any] = {"path": str(item["path"])}
-        if "equals" in item:
-            entry["equals"] = item["equals"]
-        elif "equals_prepared" in item:
-            field = str(item["equals_prepared"])
-            if field not in _PREPARED_FIELDS:
-                raise InfrastructureReliabilityError(
-                    "equals_prepared must name " + ", ".join(sorted(_PREPARED_FIELDS))
-                )
-            entry["equals_prepared"] = field
-        else:
-            raise InfrastructureReliabilityError(
-                "each assert_json entry needs 'equals' or 'equals_prepared'"
-            )
-        out.append(entry)
-    return out
-
-
-def _norm_probe(name: str, raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, Mapping):
-        raise InfrastructureReliabilityError(f"probe {name!r} must be a mapping")
-    role = str(raw.get("role") or "").strip()
-    if role not in {"credential", "context", "destination", "readback", "other"}:
-        raise InfrastructureReliabilityError(
-            f"probe {name!r} needs role credential|context|destination|readback|other"
-        )
-    commands = [_norm_spec(item) for item in (raw.get("commands") or [])]
-    if not commands:
-        raise InfrastructureReliabilityError(
-            f"probe {name!r} needs at least one command"
-        )
-    assertions = _norm_assertions(raw.get("assert_json"))
-    line_equals = raw.get("assert_line_equals")
-    if role == "context" and not assertions and line_equals is None:
-        raise InfrastructureReliabilityError(
-            f"context probe {name!r} must assert an actual remote value "
-            "(assert_json or assert_line_equals); a backend label is not a target context"
-        )
-    primary = bool(raw.get("primary", False))
-    applied = [int(x) for x in (raw.get("applied_exit_codes") or [])]
-    absent = [int(x) for x in (raw.get("absent_exit_codes") or [])]
-    if role == "readback" and primary and not applied:
-        raise InfrastructureReliabilityError(
-            f"primary readback probe {name!r} must declare applied_exit_codes"
-        )
-    if primary and not assertions and line_equals is None:
-        raise InfrastructureReliabilityError(
-            f"primary readback probe {name!r} must assert the actual desired state"
-        )
-    return {
-        "role": role,
-        "commands": commands,
-        "success_exit_codes": [int(x) for x in (raw.get("success_exit_codes") or [0])],
-        "applied_exit_codes": applied,
-        "absent_exit_codes": absent,
-        "assert_json": assertions,
-        "assert_line_equals": None if line_equals is None else str(line_equals),
-        "primary": primary,
-    }
-
-
-def _norm_route(name: str, raw: Any, *, defaults: Mapping[str, Any]) -> dict[str, Any]:
-    if not isinstance(raw, Mapping):
-        raise InfrastructureReliabilityError(f"route {name!r} must be a mapping")
-    probes = {
-        str(pname): _norm_probe(str(pname), pspec)
-        for pname, pspec in dict(raw.get("probes") or {}).items()
-    }
-    primaries = [pname for pname, spec in probes.items() if spec["primary"]]
-    mutations = [_norm_spec(item) for item in (raw.get("mutation_commands") or [])]
-    if mutations and len(primaries) != 1:
-        raise InfrastructureReliabilityError(
-            f"route {name!r} performs mutations and must declare exactly one "
-            "primary desired-state readback probe"
-        )
-    required = [str(x) for x in (raw.get("required_probes") or [])]
-    unknown = [x for x in required if x not in probes]
-    if unknown:
-        raise InfrastructureReliabilityError(
-            f"route {name!r} requires undefined probes: {', '.join(sorted(unknown))}"
-        )
-    if mutations and not any(probes[x]["role"] == "context" for x in required):
-        raise InfrastructureReliabilityError(
-            f"route {name!r} performs mutations and must require a context probe"
-        )
-    return {
-        "description": str(raw.get("description") or ""),
-        "credentials": [str(x) for x in (raw.get("credentials") or [])],
-        "loader": str(raw.get("loader") or ""),
-        "identity_files": [str(x) for x in (raw.get("identity_files") or [])],
-        "required_files": [str(x) for x in (raw.get("required_files") or [])],
-        "ssh_config": str(raw.get("ssh_config") or ""),
-        "required_probes": required,
-        "mutation_commands": mutations,
-        "read_only_commands": [
-            _norm_spec(item) for item in (raw.get("read_only_commands") or [])
-        ],
-        "probes": probes,
-        "primary_probe": primaries[0] if primaries else None,
-        "evidence_max_age_seconds": int(
-            raw.get("evidence_max_age_seconds")
-            or defaults.get("evidence_max_age_seconds")
-            or DEFAULT_EVIDENCE_MAX_AGE_SECONDS
-        ),
-        "approval_ttl_seconds": int(
-            raw.get("approval_ttl_seconds")
-            or defaults.get("approval_ttl_seconds")
-            or defaults.get("evidence_max_age_seconds")
-            or DEFAULT_EVIDENCE_MAX_AGE_SECONDS
-        ),
-        "approval_request_ttl_seconds": int(
-            raw.get("approval_request_ttl_seconds")
-            or defaults.get("approval_request_ttl_seconds")
-            or DEFAULT_APPROVAL_REQUEST_TTL_SECONDS
-        ),
-        "max_attempts": int(
-            raw.get("max_attempts")
-            or defaults.get("max_attempts")
-            or DEFAULT_MAX_ATTEMPTS
-        ),
-    }
-
-
-def load_policy() -> dict[str, Any]:
-    """Return the validated protocol policy. Raises on a malformed config."""
-    section = _raw_config()
-    defaults = {
-        "evidence_max_age_seconds": section.get("evidence_max_age_seconds"),
-        "approval_ttl_seconds": section.get("approval_ttl_seconds"),
-        "approval_request_ttl_seconds": section.get("approval_request_ttl_seconds"),
-        "max_attempts": section.get("max_attempts"),
-    }
-    routes = {
-        str(name): _norm_route(str(name), spec, defaults=defaults)
-        for name, spec in dict(section.get("routes") or {}).items()
-    }
-    return {
-        "enabled": bool(section.get("enabled")),
-        "adoption_cutoff": _parse_cutoff(section.get("adoption_cutoff")),
-        "adoption_cutoff_raw": section.get("adoption_cutoff"),
-        "profiles": sorted({
-            str(x).strip().casefold()
-            for x in (section.get("profiles") or [])
-            if str(x).strip()
-        }),
-        "evidence_max_age_seconds": int(
-            section.get("evidence_max_age_seconds") or DEFAULT_EVIDENCE_MAX_AGE_SECONDS
-        ),
-        "routes": routes,
-    }
-
-
 # ---------------------------------------------------------------------------
 # enrollment and applicability
 # ---------------------------------------------------------------------------
@@ -571,19 +291,6 @@ def load_policy() -> dict[str, Any]:
 
 def is_enrolled(conn, task_id: str) -> bool:
     return bool(_event_rows(conn, task_id, (EVENT_ENROLLED,)))
-
-
-def _config_applies(policy: Mapping[str, Any], row) -> bool:
-    if not policy.get("enabled"):
-        return False
-    if row is None:
-        return False
-    profiles = policy.get("profiles") or []
-    if profiles and str(row["assignee"] or "").casefold() not in profiles:
-        return False
-    if int(row["created_at"] or 0) < int(policy.get("adoption_cutoff") or 0):
-        return False
-    return True
 
 
 def applies_to_task(conn, task_id: str) -> bool:
@@ -596,18 +303,18 @@ def applies_to_task(conn, task_id: str) -> bool:
     """
     if is_enrolled(conn, task_id):
         return True
-    return _config_applies(load_policy(), _task_row(conn, task_id))
+    return infrastructure_reliability_policy._config_applies(infrastructure_reliability_policy.load_policy(), _task_row(conn, task_id))
 
 
 def maybe_enroll_task(conn, task_id: str) -> bool:
     """Persist enrollment for a claimed task. Idempotent; never reopens done."""
     if is_enrolled(conn, task_id):
         return True
-    policy = load_policy()
+    policy = infrastructure_reliability_policy.load_policy()
     row = _task_row(conn, task_id)
     if row is None or row["status"] in {"done", "archived"}:
         return False
-    if not _config_applies(policy, row):
+    if not infrastructure_reliability_policy._config_applies(policy, row):
         return False
     from hermes_cli import kanban_db as kb
 
@@ -634,225 +341,6 @@ def maybe_enroll_task(conn, task_id: str) -> bool:
 # ---------------------------------------------------------------------------
 # command classification
 # ---------------------------------------------------------------------------
-
-
-def _split_top_level(command: str) -> tuple[list[str], set[str]]:
-    """Split *command* on unquoted shell operators.
-
-    Returns the top-level segments plus the shell features that were found.
-    Quoting is honored so a mapped operation inside a quoted argument is not
-    mistaken for a shell operator, and an unbalanced quote is reported rather
-    than silently dropped.
-    """
-    segments: list[str] = []
-    features: set[str] = set()
-    buf: list[str] = []
-    quote: Optional[str] = None
-    index = 0
-    length = len(command)
-    while index < length:
-        char = command[index]
-        if quote is not None:
-            if char == "\\" and quote == '"' and index + 1 < length:
-                buf.append(char)
-                buf.append(command[index + 1])
-                index += 2
-                continue
-            buf.append(char)
-            if char == quote:
-                quote = None
-            index += 1
-            continue
-        if char in ("'", '"'):
-            quote = char
-            buf.append(char)
-            index += 1
-            continue
-        if char == "\\" and index + 1 < length:
-            buf.append(char)
-            buf.append(command[index + 1])
-            index += 2
-            continue
-        pair = command[index : index + 2]
-        if pair in ("$(", "<(", ">("):
-            features.add("substitution")
-            buf.append(pair)
-            index += 2
-            continue
-        if pair in (">>", "<<", ">&", "&>", "2>"):
-            features.add("redirect")
-            buf.append(pair)
-            index += 2
-            continue
-        if pair in ("&&", "||"):
-            features.add("compound")
-            segments.append("".join(buf))
-            buf = []
-            index += 2
-            continue
-        if char in (";", "|", "\n", "&"):
-            features.add("compound")
-            segments.append("".join(buf))
-            buf = []
-            index += 1
-            continue
-        if char in (">", "<"):
-            features.add("redirect")
-            buf.append(char)
-            index += 1
-            continue
-        if char == "`":
-            features.add("substitution")
-            buf.append(char)
-            index += 1
-            continue
-        buf.append(char)
-        index += 1
-    if quote is not None:
-        features.add("unbalanced_quote")
-    segments.append("".join(buf))
-    return [segment.strip() for segment in segments if segment.strip()], features
-
-
-def _argv_of(segment: str) -> Optional[list[str]]:
-    try:
-        argv = shlex.split(segment)
-    except ValueError:
-        return None
-    return argv or None
-
-
-def _nested_scripts(argv: list[str]) -> list[str]:
-    """Return script strings passed to an interpreter via -c/-e."""
-    if not argv:
-        return []
-    name = os.path.basename(argv[0])
-    if name not in _INTERPRETERS:
-        return []
-    scripts = []
-    for position, token in enumerate(argv[1:], start=1):
-        if token in _SCRIPT_FLAGS and position + 1 < len(argv):
-            scripts.append(argv[position + 1])
-    return scripts
-
-
-def _all_argvs(command: str, depth: int = 0) -> tuple[list[list[str]], set[str]]:
-    """Return every argv reachable from *command*, including nested scripts."""
-    segments, features = _split_top_level(command)
-    argvs: list[list[str]] = []
-    for segment in segments:
-        argv = _argv_of(segment)
-        if argv is None:
-            features.add("unparsable")
-            continue
-        argvs.append(argv)
-        if depth < _MAX_NEST_DEPTH:
-            for script in _nested_scripts(argv):
-                nested_argvs, nested_features = _all_argvs(script, depth + 1)
-                argvs.extend(nested_argvs)
-                features |= {f"nested_{name}" for name in nested_features}
-                features.add("nested")
-    return argvs, features
-
-
-def _strip_shell_tail(argv: list[str]) -> Optional[list[str]]:
-    """Return *argv* truncated at its first shell operator token.
-
-    Returns ``None`` when *argv* carries no operator token, so the caller can
-    tell "nothing was stripped" from "the whole command was an operator".
-    """
-    for index, token in enumerate(argv):
-        if token in _SHELL_OPERATOR_TOKENS or token[:1] in (">", "<"):
-            return argv[:index] or None
-    return None
-
-
-def _spec_verb_matches(argv: list[str], spec: Mapping[str, Any]) -> bool:
-    """True when *argv* invokes this spec's operation, whatever its arguments.
-
-    Argument count and argument binding are checked separately, so a mapped
-    mutation carrying extra or wrong arguments is still recognised as that
-    mutation and refused, rather than falling through as unclassified and
-    running unrecorded.
-    """
-    base = list(spec["argv"])
-    if len(argv) < len(base) or argv[: len(base)] != base:
-        return False
-    rest = argv[len(base) :]
-    remote = spec.get("remote")
-    if remote is None:
-        return True
-    if not rest:
-        return False
-    # sshd hands the far side the space-joined remainder as
-    # SSH_ORIGINAL_COMMAND, so both `alias 'a b'` and `alias a b` are the
-    # same remote request and must classify identically.
-    remote_command = " ".join(rest)
-    if remote.get("exact") is not None:
-        return remote_command == remote["exact"]
-    remote_argv = _argv_of(remote_command)
-    if remote_argv is None:
-        return False
-    prefix = list(remote.get("prefix") or [])
-    return remote_argv[: len(prefix)] == prefix
-
-
-def _spec_arity_ok(argv: list[str], spec: Mapping[str, Any]) -> bool:
-    """True when *argv* carries no argument the spec did not allow for."""
-    rest = argv[len(spec["argv"]) :]
-    remote = spec.get("remote")
-    if remote is None:
-        if spec.get("exact") and rest:
-            return False
-        max_args = spec.get("max_args")
-        return max_args is None or len(rest) <= int(max_args)
-    if remote.get("exact") is not None:
-        return True
-    remote_argv = _argv_of(" ".join(rest)) or []
-    max_args = remote.get("max_args")
-    return max_args is None or len(remote_argv) <= int(max_args)
-
-
-def _spec_matches(argv: list[str], spec: Mapping[str, Any]) -> bool:
-    return _spec_verb_matches(argv, spec) and _spec_arity_ok(argv, spec)
-
-
-def _spec_binding_ok(
-    argv: list[str], spec: Mapping[str, Any], plan: Optional[Mapping[str, Any]]
-) -> bool:
-    """True when every bound remote argument equals the prepared field.
-
-    A spec with no bindings is always satisfied. A spec *with* bindings and no
-    prepared plan is never satisfied: there is nothing to bind to.
-    """
-    remote = spec.get("remote") or {}
-    bindings = remote.get("args_equal_prepared") or {}
-    if not bindings:
-        return True
-    if plan is None:
-        return False
-    remote_argv = _argv_of(" ".join(argv[len(spec["argv"]) :]))
-    if remote_argv is None:
-        return False
-    for position, field in bindings.items():
-        expected = str(plan.get(field) or "")
-        if not expected or position >= len(remote_argv):
-            return False
-        if remote_argv[position] != expected:
-            return False
-    return True
-
-
-def _first_match(
-    argv: list[str],
-    specs: Iterable[Mapping[str, Any]],
-    plan: Optional[Mapping[str, Any]] = None,
-) -> bool:
-    """True when *argv* matches a spec and satisfies that spec's bindings."""
-    return any(
-        _spec_matches(argv, spec) and _spec_binding_ok(argv, spec, plan)
-        for spec in specs
-    )
 
 
 class Classification:
@@ -884,14 +372,14 @@ def classify_command(
     simple argv, for the route the task actually prepared.
     """
     plan = latest_plan(conn, task_id)
-    policy = policy if policy is not None else load_policy()
+    policy = policy if policy is not None else infrastructure_reliability_policy.load_policy()
     routes = dict(policy.get("routes") or {})
-    argvs, features = _all_argvs(command)
+    argvs, features = infrastructure_reliability_commands._all_argvs(command)
 
     if "unbalanced_quote" in features or "unparsable" in features:
         # Fail closed only when the unparseable text could carry a mapped
         # mutation; otherwise leave ordinary quoting quirks alone.
-        if any(_route_mutation_text_hint(command, route) for route in routes.values()):
+        if any(infrastructure_reliability_commands._route_mutation_text_hint(command, route) for route in routes.values()):
             return Classification(
                 "reject",
                 plan=plan,
@@ -908,7 +396,7 @@ def classify_command(
     # mutation would run unrecorded.
     candidates = list(argvs)
     for argv in argvs:
-        stripped = _strip_shell_tail(argv)
+        stripped = infrastructure_reliability_commands._strip_shell_tail(argv)
         if stripped is not None:
             candidates.append(stripped)
 
@@ -919,86 +407,11 @@ def classify_command(
     for name, route in routes.items():
         for argv in candidates:
             for spec in route["mutation_commands"]:
-                if _spec_verb_matches(argv, spec):
+                if infrastructure_reliability_commands._spec_verb_matches(argv, spec):
                     matched.append((name, argv, spec))
     if matched:
-        route_name, matched_argv, matched_spec = matched[0]
-        if (
-            len(argvs) > 1
-            or len(candidates) > len(argvs)
-            or features & {"compound", "redirect", "substitution", "nested"}
-        ):
-            return Classification(
-                "reject",
-                route=route_name,
-                plan=plan,
-                reason=(
-                    "a mapped infrastructure mutation must be run as one simple "
-                    "command with no pipeline, redirection, substitution, "
-                    "background operator, or interpreter wrapper"
-                ),
-            )
-        if plan is None:
-            return Classification(
-                "reject",
-                route=route_name,
-                plan=None,
-                reason=(
-                    f"route {route_name!r} mutation requires a prepared action; "
-                    "run `hermes kanban prepare` first"
-                ),
-            )
-        if plan.get("route") != route_name:
-            return Classification(
-                "reject",
-                route=route_name,
-                plan=plan,
-                reason=(
-                    f"this task prepared route {plan.get('route')!r}; it cannot run a "
-                    f"{route_name!r} mutation without preparing that route"
-                ),
-            )
-        if str(plan.get("mode") or "mutate") == "observe":
-            return Classification(
-                "reject",
-                route=route_name,
-                plan=plan,
-                reason=(
-                    "this task prepared an observation-only action; prepare a "
-                    "mutating action with `--mode mutate` before running a "
-                    "mapped route mutation"
-                ),
-            )
-        if not _spec_arity_ok(matched_argv, matched_spec):
-            return Classification(
-                "reject",
-                route=route_name,
-                plan=plan,
-                reason=(
-                    "this mutation carries arguments the route does not map; a "
-                    "mapped route mutation must run as its exact configured "
-                    "operation with no appended arguments"
-                ),
-            )
-        if not _spec_binding_ok(matched_argv, matched_spec, plan):
-            bound = ", ".join(
-                sorted(
-                    (matched_spec.get("remote") or {})
-                    .get("args_equal_prepared", {})
-                    .values()
-                )
-            )
-            return Classification(
-                "reject",
-                route=route_name,
-                plan=plan,
-                reason=(
-                    f"this mutation's arguments do not match the prepared action "
-                    f"({bound}); a route mutation may only run against the exact "
-                    "operation this task prepared"
-                ),
-            )
-        return Classification("mutation", route=route_name, plan=plan)
+        return infrastructure_reliability_commands.classify_mapped_mutation(
+            plan, argvs, candidates, features, matched)
 
     if plan is None:
         return Classification("unclassified", plan=None)
@@ -1024,11 +437,11 @@ def classify_command(
         # records nothing, so no other operation's reading can become this
         # task's evidence.
         for probe_name, probe in route["probes"].items():
-            if _first_match(single, probe["commands"], plan):
+            if infrastructure_reliability_commands._first_match(single, probe["commands"], plan):
                 return Classification(
                     "probe", route=plan["route"], probe=probe_name, plan=plan
                 )
-        if _first_match(single, route["read_only_commands"], plan):
+        if infrastructure_reliability_commands._first_match(single, route["read_only_commands"], plan):
             return Classification("read_only", route=plan["route"], plan=plan)
     return Classification("unclassified", plan=plan)
 
@@ -1043,25 +456,10 @@ def script_carries_mutation(text: str) -> bool:
     if not text:
         return False
     try:
-        routes = (load_policy().get("routes") or {}).values()
+        routes = (infrastructure_reliability_policy.load_policy().get("routes") or {}).values()
     except InfrastructureReliabilityError:
         return True
-    return any(_route_mutation_text_hint(text, route) for route in routes)
-
-
-def _route_mutation_text_hint(command: str, route: Mapping[str, Any]) -> bool:
-    """Cheap containment check used only when argv parsing failed."""
-    for spec in route.get("mutation_commands") or []:
-        head = (spec.get("argv") or [""])[0]
-        remote = spec.get("remote") or {}
-        needles = [head]
-        if remote.get("exact"):
-            needles.append(str(remote["exact"]))
-        for token in remote.get("prefix") or []:
-            needles.append(str(token))
-        if all(needle and needle in command for needle in needles):
-            return True
-    return False
+    return any(infrastructure_reliability_commands._route_mutation_text_hint(text, route) for route in routes)
 
 
 # ---------------------------------------------------------------------------
@@ -1126,7 +524,7 @@ def prepare_action(
             "a prior mutation outcome is unknown; run that action's primary readback "
             "before changing route, target, candidate, intent, or target context"
         )
-    policy = load_policy()
+    policy = infrastructure_reliability_policy.load_policy()
     if route not in (policy.get("routes") or {}):
         raise InfrastructureReliabilityError(f"unknown infrastructure route {route!r}")
     route_policy = policy["routes"][route]
@@ -1176,103 +574,21 @@ def prepare_action(
     # Every prepared action checks the route's local access materials, so a
     # missing key or an unreadable loader is a preparation failure rather than
     # a surprise at mutation time.
-    _assert_route_materials(route, route_policy)
-    _assert_operation_bindings(route, route_policy, operation)
+    infrastructure_reliability_policy._assert_route_materials(route, route_policy)
+    infrastructure_reliability_policy._assert_operation_bindings(route, route_policy, operation)
     fields["operation"] = str(operation or "").strip()
     plan_digest = _sha(json.dumps(fields, sort_keys=True, separators=(",", ":")))
     payload = {
         **fields,
         "plan_digest": plan_digest,
         "prepared_run_id": run_id,
-        "policy": _plan_policy_snapshot(route_policy),
+        "policy": infrastructure_reliability_policy._plan_policy_snapshot(route_policy),
     }
     from hermes_cli import kanban_db as kb
 
     with kb.write_txn(conn):
         kb._append_event(conn, task_id, EVENT_PREPARED, payload, run_id=run_id)
     return payload
-
-
-def _assert_route_materials(route: str, route_policy: Mapping[str, Any]) -> None:
-    """Check the route's *existing* local access materials are present.
-
-    Only presence, type, and permission bits are inspected. Key material and
-    credential values are never opened or read.
-    """
-    loader = route_policy.get("loader")
-    if loader and not os.access(loader, os.X_OK):
-        raise InfrastructureReliabilityError(
-            f"route {route!r} loader is missing or not executable: {loader}"
-        )
-    ssh_config = route_policy.get("ssh_config")
-    if ssh_config and not Path(ssh_config).is_file():
-        raise InfrastructureReliabilityError(
-            f"route {route!r} ssh_config is missing: {ssh_config}"
-        )
-    for identity in route_policy.get("identity_files") or []:
-        path = Path(identity)
-        if not path.is_file():
-            raise InfrastructureReliabilityError(
-                f"route {route!r} identity file is missing: {identity}"
-            )
-        mode = path.stat().st_mode & 0o077
-        if mode:
-            raise InfrastructureReliabilityError(
-                f"route {route!r} identity file {identity} is group/world accessible"
-            )
-    # Files the route needs but that are not secret: a pinned CA bundle, a
-    # pinned known_hosts entry. Presence only; the bytes are never opened.
-    for required in route_policy.get("required_files") or []:
-        if not Path(required).is_file():
-            raise InfrastructureReliabilityError(
-                f"route {route!r} required file is missing: {required}"
-            )
-
-
-def _route_bound_fields(route_policy: Mapping[str, Any]) -> set[str]:
-    """Return the prepared fields this route's command arguments bind to."""
-    specs = list(route_policy.get("mutation_commands") or [])
-    specs.extend(route_policy.get("read_only_commands") or [])
-    for probe in (route_policy.get("probes") or {}).values():
-        specs.extend(probe.get("commands") or [])
-    fields: set[str] = set()
-    for spec in specs:
-        fields.update(
-            (spec.get("remote") or {}).get("args_equal_prepared", {}).values()
-        )
-    return fields
-
-
-def _assert_operation_bindings(
-    route: str, route_policy: Mapping[str, Any], operation: str
-) -> None:
-    """Refuse to prepare a route that binds an operation id without one."""
-    if (
-        "operation" in _route_bound_fields(route_policy)
-        and not str(operation or "").strip()
-    ):
-        raise InfrastructureReliabilityError(
-            f"route {route!r} binds its command arguments to a far-side operation "
-            "id; prepare it with --operation <id> so no other operation's result "
-            "can be used as this task's evidence"
-        )
-
-
-def _plan_policy_snapshot(route_policy: Mapping[str, Any]) -> dict[str, Any]:
-    """Snapshot the parts of the route policy the plan is bound to."""
-    return {
-        "credentials": list(route_policy["credentials"]),
-        "loader": route_policy["loader"],
-        "identity_files": list(route_policy["identity_files"]),
-        "required_files": list(route_policy["required_files"]),
-        "ssh_config": route_policy["ssh_config"],
-        "required_probes": list(route_policy["required_probes"]),
-        "primary_probe": route_policy["primary_probe"],
-        "evidence_max_age_seconds": route_policy["evidence_max_age_seconds"],
-        "approval_ttl_seconds": route_policy["approval_ttl_seconds"],
-        "approval_request_ttl_seconds": route_policy["approval_request_ttl_seconds"],
-        "max_attempts": route_policy["max_attempts"],
-    }
 
 
 def record_checkpoint(
@@ -1315,132 +631,12 @@ def record_blocked(conn, task_id: str, phase: str, reason: str) -> None:
                 run_id=_current_run(conn, task_id),
             )
     except Exception:  # pragma: no cover - auditing must never mask the block
-        pass
+        logger.exception("Could not record infrastructure admission block")
 
 
 # ---------------------------------------------------------------------------
 # probe results, approval binding, mutation accounting
 # ---------------------------------------------------------------------------
-
-
-def _json_path(document: Any, path: str) -> tuple[bool, Any]:
-    current = document
-    for part in path.split("."):
-        if isinstance(current, Mapping):
-            if part not in current:
-                return False, None
-            current = current[part]
-        elif isinstance(current, (list, tuple)):
-            try:
-                current = current[int(part)]
-            except (ValueError, IndexError):
-                return False, None
-        else:
-            return False, None
-    return True, current
-
-
-def _check_assertions(
-    probe: Mapping[str, Any], plan: Mapping[str, Any], output: str
-) -> tuple[bool, int]:
-    """Evaluate the probe's assertions against real command output.
-
-    Only the verdict and the number of assertions are ever persisted; the
-    output itself is reduced to a digest.
-    """
-    checks = 0
-    text = (output or "").strip()
-    expected_line = probe.get("assert_line_equals")
-    if expected_line is not None:
-        checks += 1
-        if text != expected_line:
-            return False, checks
-    assertions = probe.get("assert_json") or []
-    if assertions:
-        document: Any = None
-        parsed = False
-        for candidate_text in (text, text.splitlines()[-1] if text else ""):
-            if not candidate_text:
-                continue
-            try:
-                document = json.loads(candidate_text)
-                parsed = True
-                break
-            except ValueError:
-                continue
-        if not parsed:
-            return False, checks + len(assertions)
-        for assertion in assertions:
-            checks += 1
-            found, value = _json_path(document, assertion["path"])
-            if not found:
-                return False, checks
-            if "equals" in assertion:
-                if value != assertion["equals"]:
-                    return False, checks
-            else:
-                if str(value) != str(plan.get(assertion["equals_prepared"]) or ""):
-                    return False, checks
-    return True, checks
-
-
-def _write_receipt(
-    conn, task_id: str, payload: Mapping[str, Any]
-) -> tuple[int, str, str]:
-    """Write the durable evidence receipt into the existing attachment store."""
-    from hermes_cli import kanban_db as kb
-
-    directory = kb.task_attachments_dir(task_id)
-    directory.mkdir(parents=True, exist_ok=True)
-    encoded = (
-        json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
-    stem = f"{RECEIPT_PREFIX}{payload['plan_digest'][:12]}-{int(time.time())}"
-    suffix = 0
-    while True:
-        candidate = directory / (
-            f"{stem}.json" if suffix == 0 else f"{stem}-{suffix}.json"
-        )
-        try:
-            handle = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            break
-        except FileExistsError:
-            suffix += 1
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except Exception:
-        candidate.unlink(missing_ok=True)
-        raise
-    cursor = conn.execute(
-        "INSERT INTO task_attachments "
-        "(task_id, filename, stored_path, content_type, size, uploaded_by, created_at) "
-        "VALUES (?, ?, ?, 'application/json', ?, 'infrastructure_reliability', ?)",
-        (
-            task_id,
-            candidate.name,
-            str(candidate.resolve()),
-            len(encoded),
-            int(time.time()),
-        ),
-    )
-    kb._append_event(
-        conn,
-        task_id,
-        "attached",
-        {
-            "filename": candidate.name,
-            "size": len(encoded),
-            "by": "infrastructure_reliability",
-        },
-    )
-    return (
-        int(cursor.lastrowid),
-        str(candidate.resolve()),
-        hashlib.sha256(encoded).hexdigest(),
-    )
 
 
 def unresolved_mutation(
@@ -1479,49 +675,6 @@ def attempt_count(conn, task_id: str, plan_digest: str) -> int:
         for row in _event_rows(conn, task_id, (EVENT_STARTED,))
         if row["payload"].get("plan_digest") == plan_digest
     )
-
-
-def _required_probes_fresh(
-    conn, task_id: str, plan: Mapping[str, Any]
-) -> tuple[bool, str]:
-    snapshot = dict(plan.get("policy") or {})
-    max_age = int(
-        snapshot.get("evidence_max_age_seconds") or DEFAULT_EVIDENCE_MAX_AGE_SECONDS
-    )
-    now = int(time.time())
-    latest: dict[str, dict] = {}
-    for row in _event_rows(conn, task_id, (EVENT_PROBE,)):
-        payload = row["payload"]
-        if payload.get("plan_digest") == plan["plan_digest"]:
-            latest[str(payload.get("probe"))] = row
-    # A probe that actually ran and failed is the more useful blocker to
-    # report, so rank real failures ahead of staleness and staleness ahead of
-    # a probe that was never run. Every listed probe is still required.
-    problems: list[tuple[int, str]] = []
-    for name in snapshot.get("required_probes") or []:
-        row = latest.get(str(name))
-        if row is None:
-            problems.append((2, f"required {name!r} probe has not run for this action"))
-            continue
-        payload = row["payload"]
-        if payload.get("status") != "passed":
-            problems.append((0, f"the latest {name!r} probe did not pass"))
-            continue
-        if payload.get("role") == "context" and not payload.get("assertions_passed"):
-            problems.append((
-                0,
-                (
-                    f"the {name!r} probe did not assert the prepared target context "
-                    "from the actual remote response"
-                ),
-            ))
-            continue
-        if now - int(row["created_at"]) > max_age:
-            problems.append((1, f"the {name!r} probe result is stale; run it again"))
-    if problems:
-        problems.sort(key=lambda item: item[0])
-        return False, problems[0][1]
-    return True, ""
 
 
 def find_live_approval(conn, task_id: str, command: str) -> Optional[dict[str, Any]]:
@@ -1660,7 +813,7 @@ def begin_mutation(
             raise InfrastructureReliabilityError(
                 "stale worker run cannot start this mutation"
             )
-        ok, reason = _required_probes_fresh(conn, task_id, plan)
+        ok, reason = infrastructure_reliability_evidence._required_probes_fresh(conn, task_id, plan)
         if not ok:
             raise InfrastructureReliabilityError(reason)
         pending = unresolved_mutation(conn, task_id, plan["plan_digest"])
@@ -1736,19 +889,6 @@ class InfrastructureApprovalPending(InfrastructureReliabilityError):
         self.request = dict(request)
 
 
-def _subscription_identity(sub: Mapping[str, Any]) -> dict[str, Any]:
-    """Reduce a notify subscription to the fields ownership is checked on."""
-    return {
-        "platform": str(sub.get("platform") or "").strip().casefold(),
-        "chat_id": str(sub.get("chat_id") or ""),
-        "thread_id": str(sub.get("thread_id") or ""),
-        "user_id": str(sub.get("user_id") or ""),
-        "user_id_alt": str(sub.get("user_id_alt") or ""),
-        "notifier_profile": str(sub.get("notifier_profile") or ""),
-        "chat_type": str(sub.get("chat_type") or ""),
-    }
-
-
 def owning_subscriptions(conn, task_id: str) -> list[dict[str, Any]]:
     """Return the notification subscriptions that own this task's delivery."""
     from hermes_cli import kanban_db as kb
@@ -1804,57 +944,10 @@ def approval_generation(
     )
 
 
-def _requests(conn, task_id: str) -> list[dict[str, Any]]:
-    return _event_rows(conn, task_id, (EVENT_APPROVAL_REQUESTED,))
-
-
-def _decisions(conn, task_id: str) -> dict[str, dict[str, Any]]:
-    """Return the first recorded decision per request id.
-
-    First, not last: a decision is once-only, so a replayed or contradictory
-    second write can never reinterpret an answer that was already given.
-    """
-    out: dict[str, dict[str, Any]] = {}
-    for row in _event_rows(conn, task_id, (EVENT_APPROVAL_DECIDED,)):
-        rid = str(row["payload"].get("request_id") or "")
-        if rid and rid not in out:
-            out[rid] = dict(row["payload"], recorded_at=row["created_at"])
-    return out
-
-
-def _delivery_state(conn, task_id: str) -> dict[str, dict[str, Any]]:
-    """Fold the delivery attempt log into one state per request id."""
-    state: dict[str, dict[str, Any]] = {}
-    kinds = (EVENT_APPROVAL_DELIVERED, EVENT_APPROVAL_DELIVERY_FAILED)
-    for row in _event_rows(conn, task_id, kinds):
-        rid = str(row["payload"].get("request_id") or "")
-        if not rid:
-            continue
-        entry = state.setdefault(
-            rid,
-            {
-                "attempts": 0,
-                "delivered_at": None,
-                "last_attempt_at": 0,
-                "last_error": None,
-                "destination": None,
-            },
-        )
-        entry["attempts"] += 1
-        entry["last_attempt_at"] = int(row["created_at"])
-        entry["destination"] = row["payload"].get("destination") or entry["destination"]
-        if row["kind"] == EVENT_APPROVAL_DELIVERED:
-            entry["delivered_at"] = int(row["created_at"])
-            entry["last_error"] = None
-        else:
-            entry["last_error"] = row["payload"].get("error")
-    return state
-
-
 def approval_requests(conn, task_id: str) -> list[dict[str, Any]]:
     """Return every durable request for this task with its live state."""
-    decisions = _decisions(conn, task_id)
-    deliveries = _delivery_state(conn, task_id)
+    decisions = infrastructure_reliability_approval_helpers._decisions(conn, task_id)
+    deliveries = infrastructure_reliability_approval_helpers._delivery_state(conn, task_id)
     resume_rows = _event_rows(
         conn, task_id, (EVENT_APPROVAL_RESUMED, EVENT_APPROVAL_RESUME_FAILED)
     )
@@ -1865,7 +958,7 @@ def approval_requests(conn, task_id: str) -> list[dict[str, Any]]:
             resume_state[rid] = dict(row["payload"], kind=row["kind"])
     now = int(time.time())
     out: list[dict[str, Any]] = []
-    for row in _requests(conn, task_id):
+    for row in infrastructure_reliability_approval_helpers._requests(conn, task_id):
         payload = dict(row["payload"])
         rid = str(payload.get("request_id") or "")
         decision = decisions.get(rid)
@@ -1928,25 +1021,6 @@ def delivery_is_due(request: Mapping[str, Any], *, now: Optional[int] = None) ->
     return int(now if now is not None else time.time()) >= delivery_due_at(request)
 
 
-def _matching_subscription(
-    conn, task_id: str, request: Mapping[str, Any]
-) -> Optional[dict[str, Any]]:
-    """Return the live subscription this request was addressed to."""
-    wanted = dict(request.get("subscription") or {})
-    for sub in owning_subscriptions(conn, task_id):
-        identity = _subscription_identity(sub)
-        if (
-            identity["platform"] == wanted.get("platform")
-            and identity["chat_id"] == wanted.get("chat_id")
-            and identity["thread_id"] == wanted.get("thread_id")
-            and identity["notifier_profile"] == wanted.get("notifier_profile")
-            and identity["user_id"] == (wanted.get("user_id") or "")
-            and identity["user_id_alt"] == (wanted.get("user_id_alt") or "")
-        ):
-            return sub
-    return None
-
-
 def open_approval_request(
     conn,
     task_id: str,
@@ -1980,7 +1054,7 @@ def open_approval_request(
         raise InfrastructureReliabilityError(
             "stale worker run cannot request approval for this mutation"
         )
-    ok, reason = _required_probes_fresh(conn, task_id, plan)
+    ok, reason = infrastructure_reliability_evidence._required_probes_fresh(conn, task_id, plan)
     if not ok:
         raise InfrastructureReliabilityError(reason)
     if unresolved_mutation(conn, task_id, plan["plan_digest"]) is not None:
@@ -2026,9 +1100,9 @@ def open_approval_request(
     # subscription whose identity sorts first. Chief owns the credentials for
     # whichever profile that row names; this module never resolves an adapter.
     sub = min(
-        subs, key=lambda row: json.dumps(_subscription_identity(row), sort_keys=True)
+        subs, key=lambda row: json.dumps(infrastructure_reliability_approval_helpers._subscription_identity(row), sort_keys=True)
     )
-    identity = _subscription_identity(sub)
+    identity = infrastructure_reliability_approval_helpers._subscription_identity(sub)
     if not identity["platform"] or not identity["chat_id"]:
         raise InfrastructureReliabilityError(
             "the subscription that owns this task names no delivery destination, so "
@@ -2087,7 +1161,7 @@ def open_approval_request(
         "subscription": identity,
     }
     with kb.write_txn(conn):
-        for row in _requests(conn, task_id):
+        for row in infrastructure_reliability_approval_helpers._requests(conn, task_id):
             if row["payload"].get("request_id") == request_id:
                 return find_approval_request(conn, task_id, request_id) or dict(
                     row["payload"]
@@ -2296,7 +1370,7 @@ def decide_approval_request(
         )
         if not ok:
             raise InfrastructureReliabilityError(why)
-        if _matching_subscription(conn, task_id, request) is None:
+        if infrastructure_reliability_approval_helpers._matching_subscription(conn, task_id, request) is None:
             raise InfrastructureReliabilityError(
                 "the subscription this request was addressed to no longer exists, so "
                 "its ownership can no longer be checked"
@@ -2383,6 +1457,7 @@ def locate_approval_request(request_id: str) -> Optional[dict[str, Any]]:
     try:
         boards = kb.list_boards(include_archived=False)
     except Exception:
+        logger.exception("Could not enumerate approval boards")
         boards = [kb.read_board_metadata(kb.DEFAULT_BOARD)]
     seen: set[str] = set()
     for meta in boards:
@@ -2390,6 +1465,7 @@ def locate_approval_request(request_id: str) -> Optional[dict[str, Any]]:
         try:
             resolved = str(kb.kanban_db_path(slug).resolve())
         except Exception:
+            logger.exception("Could not resolve approval board")
             resolved = f"slug:{slug}"
         if resolved in seen:
             continue
@@ -2397,6 +1473,7 @@ def locate_approval_request(request_id: str) -> Optional[dict[str, Any]]:
         try:
             conn = kbc.connect(board=slug)
         except Exception:
+            logger.exception("Could not open approval board")
             continue
         try:
             row = conn.execute(
@@ -2414,15 +1491,6 @@ def locate_approval_request(request_id: str) -> Optional[dict[str, Any]]:
         finally:
             conn.close()
     return None
-
-
-def _latest_block_event(conn, task_id: str) -> Optional[dict[str, Any]]:
-    rows = _event_rows(
-        conn,
-        task_id,
-        ("blocked", "block_loop_detected", "unblocked", "dependency_wait"),
-    )
-    return rows[-1] if rows else None
 
 
 def resume_after_decision(conn, task_id: str, request_id: str) -> tuple[bool, str]:
@@ -2478,7 +1546,7 @@ def resume_after_decision(conn, task_id: str, request_id: str) -> tuple[bool, st
         if row is None:
             return fail("task no longer exists")
         status = str(row["status"])
-        latest = _latest_block_event(conn, task_id)
+        latest = infrastructure_reliability_approval_helpers._latest_block_event(conn, task_id)
         mine = (
             latest is not None
             and latest["kind"] == "blocked"
@@ -2540,7 +1608,7 @@ def resume_after_expiry(conn, task_id: str, request_id: str) -> tuple[bool, str]
         plan = latest_plan(conn, task_id)
         if plan is None or plan.get("plan_digest") != request.get("plan_digest"):
             return False, "expired request no longer matches the current plan"
-        latest = _latest_block_event(conn, task_id)
+        latest = infrastructure_reliability_approval_helpers._latest_block_event(conn, task_id)
         row = conn.execute(
             "SELECT status, claim_lock, current_run_id FROM tasks WHERE id = ?",
             (task_id,),
@@ -2585,188 +1653,6 @@ def resume_after_expiry(conn, task_id: str, request_id: str) -> tuple[bool, str]
             },
         )
         return True, "expired request released for fresh evidence"
-
-
-def record_terminal_result(
-    conn,
-    task_id: str,
-    *,
-    command: str,
-    backend: str,
-    exit_code: int,
-    output: str = "",
-    expected_run_id: Optional[int] = None,
-) -> Optional[dict[str, Any]]:
-    """Record a probe result, or close a previously opened mutation attempt.
-
-    Nothing the model writes is consulted. Only the executed exit status,
-    assertion verdicts computed here, digests, and timestamps are persisted.
-    """
-    if not applies_to_task(conn, task_id):
-        return None
-    classification = classify_command(conn, task_id, command)
-    if classification.plan is None or classification.kind not in {"probe", "mutation"}:
-        return None
-    plan = classification.plan
-    run_id = _current_run(conn, task_id)
-    if expected_run_id is not None and run_id != int(expected_run_id):
-        raise InfrastructureReliabilityError(
-            "the task run changed while this command executed; the outcome is unknown "
-            "and must be reconciled by the current owner's primary readback"
-        )
-    from hermes_cli import kanban_db as kb
-
-    command_digest = _sha(command)
-    if classification.kind == "mutation":
-        with kb.write_txn(conn):
-            pending = unresolved_mutation(conn, task_id, plan["plan_digest"])
-            if pending is None or pending.get("command_digest") != command_digest:
-                raise InfrastructureReliabilityError(
-                    "no open attempt matches this mutation result"
-                )
-            payload = {
-                "attempt_id": pending["attempt_id"],
-                "plan_digest": plan["plan_digest"],
-                "command_digest": command_digest,
-                "exit_code": int(exit_code),
-                "status": "executed" if int(exit_code) == 0 else "failed",
-                "backend": backend,
-                "output_digest": _sha(output or ""),
-                "finished_at": int(time.time()),
-                "run_id": run_id,
-            }
-            kb._append_event(conn, task_id, EVENT_FINISHED, payload, run_id=run_id)
-        return payload
-
-    route_snapshot = dict(plan.get("policy") or {})
-    probe = _probe_spec(plan, classification.probe)
-    if probe is None:
-        return None
-    passed_exit = int(exit_code) in [int(x) for x in probe["success_exit_codes"]]
-    assertions_ok, assertion_count = _check_assertions(probe, plan, output)
-    status = "passed" if (passed_exit and assertions_ok) else "failed"
-    payload: dict[str, Any] = {
-        "plan_digest": plan["plan_digest"],
-        "probe": classification.probe,
-        "role": probe["role"],
-        "command_digest": command_digest,
-        "exit_code": int(exit_code),
-        "status": status,
-        "backend": backend,
-        "route": plan.get("route"),
-        "target": plan.get("target"),
-        "target_context": plan.get("target_context"),
-        "candidate": plan.get("candidate"),
-        "operation": plan.get("operation") or "",
-        "credentials": list(route_snapshot.get("credentials") or []),
-        "loader": route_snapshot.get("loader"),
-        "assertions_checked": assertion_count,
-        "assertions_passed": bool(assertions_ok),
-        "output_digest": _sha(output or ""),
-        "observed_at": int(time.time()),
-        "primary": bool(probe["primary"]),
-        "owner_task_id": task_id,
-        "run_id": run_id,
-    }
-    if probe["role"] == "readback":
-        if int(exit_code) in [int(x) for x in probe["applied_exit_codes"]]:
-            payload["readback"] = (
-                "applied" if (passed_exit and assertions_ok) else "unknown"
-            )
-        elif int(exit_code) in [int(x) for x in probe["absent_exit_codes"]]:
-            payload["readback"] = "absent"
-        else:
-            payload["readback"] = "unknown"
-
-    with kb.write_txn(conn):
-        pending = unresolved_mutation(conn, task_id, plan["plan_digest"])
-        if (
-            payload.get("primary")
-            and payload["status"] == "passed"
-            and payload.get("readback") == "applied"
-        ):
-            receipt = {
-                "schema_version": 2,
-                "task_id": task_id,
-                "run_id": run_id,
-                "plan_digest": plan["plan_digest"],
-                "route": plan.get("route"),
-                "target": plan.get("target"),
-                "candidate": plan.get("candidate"),
-                "intent": plan.get("intent"),
-                "target_context": plan.get("target_context"),
-                "operation": plan.get("operation") or "",
-                "mode": str(plan.get("mode") or "mutate"),
-                "probe": classification.probe,
-                "backend": backend,
-                "exit_code": int(exit_code),
-                "assertions_checked": assertion_count,
-                "output_digest": payload["output_digest"],
-                "observed_at": payload["observed_at"],
-                "settled_attempt_id": (pending or {}).get("attempt_id"),
-                "attempts": attempt_count(conn, task_id, plan["plan_digest"]),
-            }
-            attachment_id, attachment_path, attachment_sha = _write_receipt(
-                conn, task_id, receipt
-            )
-            payload.update({
-                "attachment_id": attachment_id,
-                "attachment_path": attachment_path,
-                "attachment_sha256": attachment_sha,
-            })
-        kb._append_event(conn, task_id, EVENT_PROBE, payload, run_id=run_id)
-        # A passed, assertion-verified primary readback records the live
-        # desired state for this action. It settles an attempt whose outcome
-        # was unknown, and it equally records the state after an attempt that
-        # already reported exit zero — an operation can report success and
-        # still leave the desired state absent, and a later reading is what
-        # tells the difference. A failed or wrong-context probe never resolves
-        # uncertainty.
-        if (
-            payload.get("primary")
-            and payload["status"] in {"passed", "failed"}
-            and payload.get("readback") in {"applied", "absent"}
-        ):
-            settle = payload.get("readback")
-            if settle == "applied" and payload["status"] != "passed":
-                settle = None
-            if (
-                settle == "absent"
-                and not passed_exit
-                and not probe["absent_exit_codes"]
-            ):
-                settle = None
-            if settle is not None:
-                kb._append_event(
-                    conn,
-                    task_id,
-                    EVENT_RECONCILED,
-                    {
-                        "plan_digest": plan["plan_digest"],
-                        "attempt_id": (pending or {}).get("attempt_id"),
-                        "state": settle,
-                        "probe": classification.probe,
-                        "evidence_digest": _sha(
-                            json.dumps(payload, sort_keys=True, default=str)
-                        ),
-                        "run_id": run_id,
-                    },
-                    run_id=run_id,
-                )
-    return payload
-
-
-def _probe_spec(
-    plan: Mapping[str, Any], probe_name: Optional[str]
-) -> Optional[dict[str, Any]]:
-    """Resolve the probe spec from live config, checked against the plan."""
-    if not probe_name:
-        return None
-    policy = load_policy()
-    route = (policy.get("routes") or {}).get(str(plan.get("route")))
-    if route is None:
-        return None
-    return route["probes"].get(str(probe_name))
 
 
 # ---------------------------------------------------------------------------
@@ -2844,7 +1730,7 @@ def validate_handoff(conn, task_id: str) -> tuple[bool, str]:
         # An observation still has to come from the right place with working
         # access, so the route's readiness probes apply here exactly as they
         # do before a mutation.
-        ready, ready_reason = _required_probes_fresh(conn, task_id, plan)
+        ready, ready_reason = infrastructure_reliability_evidence._required_probes_fresh(conn, task_id, plan)
         if not ready:
             return False, (
                 "an observation-only completion still needs this route's required "
@@ -2882,217 +1768,13 @@ def validate_handoff(conn, task_id: str) -> tuple[bool, str]:
             )
         floor_event = max(plan_row["id"], latest_mutation_event)
 
-    primaries = [
-        row
-        for row in _event_rows(conn, task_id, (EVENT_PROBE,))
-        if row["payload"].get("plan_digest") == digest and row["payload"].get("primary")
-    ]
-    if not primaries:
-        return False, "no primary desired-state readback has run for this action"
-    proof = primaries[-1]
-    payload = proof["payload"]
-    if payload.get("status") != "passed":
-        return (
-            False,
-            "the latest primary readback failed; the desired state is not verified",
-        )
-    if payload.get("readback") != "applied":
-        return False, (
-            "the latest primary readback does not report the prepared desired state "
-            "as applied"
-        )
-    if not payload.get("assertions_passed"):
-        return (
-            False,
-            "the latest primary readback did not assert the prepared desired state",
-        )
-    if payload.get("owner_task_id") != task_id:
-        return False, "the primary readback evidence belongs to a different task"
-    if (
-        str(payload.get("route")) != str(plan.get("route"))
-        or str(payload.get("target")) != str(plan.get("target"))
-        or str(payload.get("target_context")) != str(plan.get("target_context"))
-    ):
-        return (
-            False,
-            "the primary readback evidence is bound to a different route/target/context",
-        )
-    if str(payload.get("operation") or "") != str(plan.get("operation") or ""):
-        return False, (
-            "the primary readback evidence is bound to a different far-side operation"
-        )
-
-    if proof["id"] <= floor_event:
-        predates = (
-            "the latest mutation event"
-            if mode == "mutate"
-            else "this task's prepared observation"
-        )
-        return False, (
-            f"the primary readback evidence predates {predates}; "
-            "read the live state again now"
-        )
-    max_age = int(
-        (plan.get("policy") or {}).get("evidence_max_age_seconds")
-        or DEFAULT_EVIDENCE_MAX_AGE_SECONDS
-    )
-    if int(time.time()) - proof["created_at"] > max_age:
-        return (
-            False,
-            "the primary readback evidence is stale; read the live state again",
-        )
-
-    row = _task_row(conn, task_id)
-    proof_run = payload.get("run_id")
-    if proof_run is not None and row is not None and row["current_run_id"] is not None:
-        if int(proof_run) != int(row["current_run_id"]):
-            return False, (
-                "the primary readback was produced by a run that no longer owns this "
-                "task; the current owner must read the live state again"
-            )
-
-    attachment_id = payload.get("attachment_id")
-    attachment_row = (
-        conn.execute(
-            "SELECT stored_path, size FROM task_attachments WHERE id = ? AND task_id = ?",
-            (attachment_id, task_id),
-        ).fetchone()
-        if attachment_id is not None
-        else None
-    )
-    if attachment_row is None:
-        return (
-            False,
-            "the durable evidence receipt is missing from the task attachment store",
-        )
-    try:
-        data = Path(attachment_row["stored_path"]).read_bytes()
-    except OSError:
-        return False, "the durable evidence receipt is unreadable"
-    if len(data) != int(attachment_row["size"] or -1):
-        return False, "the durable evidence receipt size does not match its record"
-    if hashlib.sha256(data).hexdigest() != payload.get("attachment_sha256"):
-        return False, "the durable evidence receipt failed integrity verification"
-    try:
-        receipt = json.loads(data.decode("utf-8"))
-    except ValueError:
-        return False, "the durable evidence receipt is not readable JSON"
-    if receipt.get("task_id") != task_id or receipt.get("plan_digest") != digest:
-        return (
-            False,
-            "the durable evidence receipt is bound to a different task or action",
-        )
-    return True, ""
+    return infrastructure_reliability_evidence.validate_primary_receipt(
+        conn, task_id, plan, digest, floor_event, mode)
 
 
 # ---------------------------------------------------------------------------
 # worker context and status
 # ---------------------------------------------------------------------------
-
-
-def worker_context(conn, task_id: str) -> str:
-    try:
-        if not applies_to_task(conn, task_id):
-            return ""
-    except InfrastructureReliabilityError as exc:
-        return (
-            "## Infrastructure reliability protocol\n"
-            f"Protocol configuration could not be read ({exc}). Do not mutate, and "
-            "do not complete: review and done are both refused while the policy is "
-            "unknown. Block this task with that exact reason."
-        )
-    lines = [
-        "## Infrastructure reliability protocol",
-        "This task is enrolled. Ordinary read-only diagnostics run normally.",
-    ]
-    plan = latest_plan(conn, task_id)
-    if plan is None:
-        lines.extend([
-            "Before any mapped route mutation, use an available in-process preparation "
-            "tool (kanban_workflow action=prepare when installed). Otherwise hand "
-            "preparation to the orchestrator using `hermes kanban prepare <task> "
-            "--route ... --target ... --candidate ... --intent ... --target-context ...`. "
-            "Worker subprocesses cannot mutate Kanban; do not retry that CLI from terminal. "
-            "Skipping preparation blocks the mutation and blocks completion.",
-            "If this task only needs a diagnosis, or you conclude no change is "
-            "needed, prepare it with `--mode observe` and run the route's primary "
-            "readback. That closes the task with no mutation and no mutation "
-            "approval. Live-system completion with no observation is refused. "
-            "A strictly local artifact with no infrastructure action history uses "
-            "the orchestrator accept-local-artifact handoff instead; never invent "
-            "a production observation to close a local review.",
-        ])
-        return "\n".join(lines)
-    digest = plan["plan_digest"]
-    mode = str(plan.get("mode") or "mutate")
-    lines.extend([
-        f"Prepared action ({mode}): route={plan.get('route')} target={plan.get('target')} "
-        f"candidate={plan.get('candidate')} target_context={plan.get('target_context')}"
-        + (f" operation={plan.get('operation')}" if plan.get("operation") else ""),
-        f"Attempts used: {attempt_count(conn, task_id, digest)} of "
-        f"{(plan.get('policy') or {}).get('max_attempts')}",
-    ])
-    if mode == "observe":
-        lines.append(
-            "This action is observation-only. Run the required probes and the "
-            "primary readback. Do not run a mapped mutation; re-prepare with "
-            "`--mode mutate` if the target actually has to change."
-        )
-    else:
-        lines.append(
-            "Order: run the required probes, obtain an exact execution decision "
-            "(configured delegation owner for opted-in routes; otherwise the human "
-            "approval prompt), run the mutation once in the foreground, then "
-            "run the primary readback. Review and done both require that readback."
-        )
-    if unresolved_mutation(conn, task_id, digest) is not None:
-        lines.append(
-            "An attempt has no known outcome. Do NOT repeat it. Run the primary "
-            "readback first: 'applied' means the work is done, 'absent' means one new "
-            "attempt is allowed under a new human approval."
-        )
-    state = reconciled_state(conn, task_id, digest)
-    if state == "applied":
-        lines.append(
-            "The primary readback already reports this action applied. Do not repeat it."
-        )
-    granted = None
-    for request in approval_requests(conn, task_id):
-        if request.get("plan_digest") != digest:
-            continue
-        decision = request.get("decision")
-        if request["pending"]:
-            lines.append(
-                f"Approval request {request['request_id']} is waiting for a human "
-                "answer. Do not re-ask and do not work around it: run the mutation "
-                "again only after the decision arrives."
-            )
-        elif decision is not None and decision.get("approved"):
-            granted = request
-        elif decision is not None:
-            lines.append(
-                f"Approval request {request['request_id']} was denied"
-                + (f": {decision.get('reason')}" if decision.get("reason") else "")
-                + ". Do not run this mutation. Block the task with that reason."
-            )
-        elif request["expired"]:
-            lines.append(
-                f"Approval request {request['request_id']} expired unanswered. "
-                "Re-run the required probes before asking again."
-            )
-    if granted is not None:
-        lines.append(
-            f"A human granted approval request {granted['request_id']} for this exact "
-            "command, once. Follow the readback rules above, then run it a single time."
-        )
-    checkpoints = [
-        row
-        for row in _event_rows(conn, task_id, (EVENT_CHECKPOINT,))
-        if row["payload"].get("plan_digest") == digest
-    ]
-    if checkpoints:
-        lines.append(f"Latest checkpoint: {checkpoints[-1]['payload'].get('note')}")
-    return "\n".join(lines)
 
 
 def status_snapshot(conn, task_id: str) -> dict[str, Any]:

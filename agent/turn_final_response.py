@@ -16,6 +16,7 @@ from agent.reasoning_promotion import answer_in_reasoning_capability
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
 from agent.stream_delivery import publish_held_final_row, settle_handoff_hold
 from agent.turn_failure_copy import stamp_failure
+from agent.turn_final_response_owner import append_completed_response
 from agent.turn_empty_response import (
     housekeeping_reply_line, recover_empty_response, take_housekeeping_reply_line,
 )
@@ -440,11 +441,7 @@ def finish_text_response(
             final_msg["content"] = final_response
     publish_held_final_row(agent, final_msg, final_response, _joined)
 
-    if owner := getattr(agent, "_gateway_input_owner", None):
-        final_msg["display_metadata"] = {
-            **(final_msg.get("display_metadata") or {}), "gateway_completed_input_owner": owner,
-        }
-    append_message(messages, final_msg)
+    append_completed_response(agent, messages, final_msg)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps
     # _persist_session idempotent). Failure must NOT abort the turn: finalize retries.
     try:

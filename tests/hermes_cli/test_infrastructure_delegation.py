@@ -10,8 +10,8 @@ import hermes_yaml as yaml
 
 sys.path.insert(0, str(Path.cwd()))
 sys.path.insert(1, str(Path.cwd() / "tests"))
-import test_infrastructure_reliability as fixture_module
-from test_infrastructure_reliability import (
+from tests import infrastructure_fixtures as fixture_module
+from tests.infrastructure_fixtures import (
     _make_task, _prepare, _run, _run_required_probes, OPERATION, OTHER_OPERATION,
 )
 
@@ -19,6 +19,7 @@ fx = fixture_module.fx
 approvals = fixture_module.approvals
 from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
 from hermes_cli import infrastructure_reliability as ir
+from hermes_cli import infrastructure_reliability_evidence
 
 
 def configure(fx):
@@ -97,33 +98,53 @@ def test_changed_or_revoked_authorization_cannot_execute(fx, approvals, monkeypa
     with kbc.connect_closing() as conn:
         with chief(fx, monkeypatch):
             grant(fx, conn, tid)
-        if change == "task":
+        def change_task():
             with kb.write_txn(conn):
                 conn.execute("UPDATE tasks SET body='Expanded scope' WHERE id=?", (tid,))
-        elif change == "plan":
+
+        def change_plan():
             _prepare(tid, candidate="changed-target-version")
-        elif change == "policy":
+
+        def change_policy():
             fx.write_config(delegation={"enabled": False})
-        elif change == "revocation":
+
+        def change_revocation():
             with chief(fx, monkeypatch):
                 delegation.revoke(conn, tid, "User cancelled execution")
-        elif change == "human_denial":
+
+        def change_human_denial():
             with kb.write_txn(conn):
                 kb._append_event(conn, tid, ir.EVENT_APPROVAL_DECIDED, {"approved": False})
-        elif change == "pending_human":
+
+        def change_pending_human():
             with kb.write_txn(conn):
                 kb._append_event(conn, tid, ir.EVENT_APPROVAL_REQUESTED, {
                     "request_id": "fixture-pending", "expires_at": 9999999999,
                 })
-        elif change == "assignee":
+
+        def change_assignee():
             with kb.write_txn(conn):
                 conn.execute("UPDATE tasks SET assignee='personal-assistant' WHERE id=?", (tid,))
-        elif change == "expiry":
+
+        def change_expiry():
             with kb.write_txn(conn):
                 row = ir._event_rows(conn, tid, (ir.EVENT_APPROVED,))[-1]
                 payload = row["payload"];payload["expires_at"] = 1
                 conn.execute("UPDATE task_events SET payload=? WHERE id=?",
                              (json.dumps(payload), row["id"]))
+
+        changes = {
+            "task": change_task,
+            "plan": change_plan,
+            "policy": change_policy,
+            "revocation": change_revocation,
+            "human_denial": change_human_denial,
+            "pending_human": change_pending_human,
+            "assignee": change_assignee,
+            "expiry": change_expiry,
+            "command": lambda: None,
+        }
+        changes[change]()
         command = fx.mutate + " extra" if change == "command" else fx.mutate
         assert ir.find_live_approval(conn, tid, command) is None
     # A genuine explicit human decision may still authorize a changed scope;
@@ -159,7 +180,7 @@ def test_opted_in_distinct_phases_need_readback_and_cannot_replay(fx, approvals,
     _prepare(tid, route="fixture-operation", operation=OPERATION)
     assert _run(fx, tid, fx.verify_completed(OPERATION))["infrastructure_evidence"]["readback"] == "applied"
     with kbc.connect_closing() as conn:
-        ir.record_terminal_result(conn, tid, command=fx.verify_completed(OPERATION),
+        infrastructure_reliability_evidence.record_terminal_result(conn, tid, command=fx.verify_completed(OPERATION),
                                   backend="local", exit_code=1, output="later readback failed")
     _prepare(tid, route="fixture-operation", operation=OTHER_OPERATION,
              intent="second verified cutover phase")

@@ -42,6 +42,7 @@ nothing here starts a process, a service, a cron job, or a second board.
 from __future__ import annotations
 
 import json
+import logging
 import hashlib
 import os
 import sqlite3
@@ -50,6 +51,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 from hermes_cli.config import cfg_get, load_config
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Event kinds. All persisted in the existing ``task_events`` table via
@@ -171,6 +174,7 @@ def load_policy() -> Policy:
     try:
         cfg = load_config()
     except Exception:
+        logger.exception("Could not load follow-through policy")
         cfg = {}
     section = cfg_get(cfg, "kanban", "follow_through", default={}) or {}
     if not isinstance(section, dict):
@@ -305,6 +309,7 @@ def _session_origin() -> Optional[dict]:
 
             notifier_profile = get_active_profile_name() or "default"
         except Exception:
+            logger.exception("Could not resolve notifier profile")
             notifier_profile = "default"
 
     return {

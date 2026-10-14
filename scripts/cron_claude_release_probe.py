@@ -39,7 +39,7 @@ def probe():
 if __name__ == "__main__":
     try:
         result = probe()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- network/subprocess exceptions may contain credentials; return a fixed diagnostic
         # Never expose raw subprocess/network errors or environment values.
         result = {"healthy": False, "wakeAgent": True, "error": "claude_release_precheck_failed"}
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))

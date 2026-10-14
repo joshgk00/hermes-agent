@@ -141,13 +141,9 @@ def hygiene_no_commit_reason(agent) -> str:
     return "in-place commit did not complete"
 
 
-from gateway.run_turn_prepare import GatewayTurnPrepareMixin
-from gateway.run_background import GatewayBackgroundMixin
-from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
-from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+from gateway.run_turn_choices import GatewayChoiceTurnMixin
 
-
-class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
+class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin, GatewayChoiceTurnMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
 
@@ -275,33 +271,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 hidden_reasoning_incomplete=hidden_reasoning_incomplete,
                 is_context_overflow_failure=is_context_overflow_failure,
             )
-            _choice_post = (getattr(event, "metadata", None) or {}).get("_mattermost_recovery_post")
-            _choice_card_store = None
-            if source.platform == Platform.MATTERMOST:
-                from plugins.platforms.mattermost.choice_cards import store_for_home
-                _choice_card_store = store_for_home(self._resolve_profile_home_for_source(source))
-            _has_waiter = (_choice_card_store is not None and not _choice_post
-                           and _choice_card_store.pending_choice_waiter_for_turn(
-                               session_key, _run_start_route_incarnation, event.message_id))
-            if (transcript_persisted and agent_result.get("completed") is True
-                    and not agent_result.get("failed") and not agent_result.get("partial")
-                    and not agent_result.get("interrupted")
-                    and (_choice_post or _has_waiter) and prepared.persistence_owner):
-                # A successful return without a durable final row is not proof that the reply
-                # was consumed. This confirms the final assistant row carries this turn's owner.
-                _rows = await self.async_session_store.load_transcript(session_entry.session_id)
-                _choice_consumed = any(
-                    row.get("role") == "assistant" and
-                    (row.get("display_metadata") or {}).get("gateway_completed_input_owner") ==
-                    prepared.persistence_owner for row in _rows)
-            else:
-                _choice_consumed = False
-            if _choice_consumed and _choice_post and event.message_id:
-                _choice_card_store.acknowledge_choice_answer(_choice_post, event.message_id)
-            elif _choice_consumed and _has_waiter:
-                _choice_card_store.acknowledge_completed_choice_waiters(
-                    session_key, _run_start_session_id, event.message_id,
-                    route_incarnation=_run_start_route_incarnation)
+            await self._hmwa_acknowledge_choice(
+                event=event, source=source, session_entry=session_entry, session_key=session_key,
+                transcript_persisted=transcript_persisted, agent_result=agent_result, prepared=prepared,
+                _run_start_session_id=_run_start_session_id,
+                _run_start_route_incarnation=_run_start_route_incarnation,
+            )
             await self._record_room_silence_decision(
                 session_key, agent_result, _intentional_silence,
                 display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)

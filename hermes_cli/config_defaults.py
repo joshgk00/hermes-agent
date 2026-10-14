@@ -12,6 +12,8 @@ from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 #: user pins one. LEGACY_SANDBOX_IMAGES are the plain defaults that preceded the desktop stack
 #: (the 3.14 pin shipped between the two without a migration); a saved config still holding one
 #: is the template copied, and the config migration unsets it, never a user's own pin.
+from hermes_cli.config_defaults_workflow import INFRASTRUCTURE_RELIABILITY, _aux
+
 DEFAULT_SANDBOX_IMAGE = "nousresearch/hermes-sandbox:desktop"
 LEGACY_SANDBOX_IMAGES = ("nikolaik/python-nodejs:python3.11-nodejs20", "nikolaik/python-nodejs:python3.14-nodejs22")
 LEGACY_SANDBOX_IMAGE = LEGACY_SANDBOX_IMAGES[0]
@@ -1830,20 +1832,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
     "kanban": {
-        "infrastructure_reliability": {
-            "enabled": False,
-            "adoption_cutoff": None,
-            "profiles": [],
-            "evidence_max_age_seconds": 900,
-            "approval_ttl_seconds": 900,
-            "approval_request_ttl_seconds": 3600,
-            "delegation": {
-                "enabled": False, "issuer_profiles": [], "routes": [],
-                "mandate_reference": "", "ttl_seconds": 3600,
-            },
-            "max_attempts": 2,
-            "routes": {},
-        },
+        "infrastructure_reliability": INFRASTRUCTURE_RELIABILITY,
         # Auto-subscribe the originating gateway/TUI session to completion + block events when
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.

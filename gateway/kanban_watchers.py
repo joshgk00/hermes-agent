@@ -10,6 +10,7 @@ in ``kanban_watchers_common``.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from pathlib import Path
@@ -22,7 +23,6 @@ from gateway.kanban_watchers_common import (
     _resolve_auto_decompose_settings,
     _gc_retention_days,
     _to_thread_process_service,
-    logger,
 )
 from gateway.kanban_watchers_notifier import (
     _KanbanNotification,
@@ -35,6 +35,8 @@ from gateway.kanban_watchers_dispatcher import (
     _resolve_dispatcher_settings,
 )
 from hermes_cli import kanban_db_connect as kbc
+
+logger = logging.getLogger(__name__)
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
@@ -243,6 +245,7 @@ class GatewayKanbanWatchersMixin:
                     raise RuntimeError(getattr(result, "error", None) or "adapter send failed")
                 ok, sent = True, sent + 1
             except Exception as exc:
+                logger.exception("infra approval delivery failed")
                 error = str(exc)
             await _to_thread_process_service(
                 self._infra_record_delivery,
@@ -330,11 +333,11 @@ class GatewayKanbanWatchersMixin:
                 try:
                     await self._kanban_approval_delivery_tick()
                 except Exception as _infra_exc:
-                    logger.warning("infra approval delivery tick failed: %s", _infra_exc)
+                    logger.exception("infra approval delivery tick failed: %s", _infra_exc)
                 try:
                     await self._kanban_followthrough_tick()
                 except Exception as _ft_exc:
-                    logger.warning("kanban follow-through tick failed: %s", _ft_exc)
+                    logger.exception("kanban follow-through tick failed: %s", _ft_exc)
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
             await self._sleep_between_ticks(interval)
@@ -380,6 +383,7 @@ class GatewayKanbanWatchersMixin:
         try:
             boards = _kb.list_boards(include_archived=False)
         except Exception:
+            logger.exception("follow-through board enumeration failed")
             boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
         seen_db_paths: set[str] = set()
         for board_meta in boards:
@@ -388,6 +392,7 @@ class GatewayKanbanWatchersMixin:
                 with _kb.pin_first_board_resolution():
                     resolved = str(_kb.kanban_db_path(slug).resolve())
             except Exception:
+                logger.exception("follow-through board resolution failed")
                 resolved = f"slug:{slug}"
             if resolved in seen_db_paths:
                 continue
@@ -397,7 +402,7 @@ class GatewayKanbanWatchersMixin:
                     conn = kbc.connect(board=slug)
             except Exception as exc:
                 logger.debug(
-                    "kanban follow-through: cannot open board %s: %s", slug, exc
+                    "kanban follow-through: cannot open board %s: %s", slug, exc, exc_info=True
                 )
                 continue
             try:
@@ -534,7 +539,7 @@ class GatewayKanbanWatchersMixin:
             raise
         except Exception as exc:
             error = str(exc)[:300]
-            logger.warning("follow-through delivery failed for %s: %s", tid, error)
+            logger.exception("follow-through delivery failed for %s: %s", tid, error)
         finally:
             stop.set()
             await heartbeat

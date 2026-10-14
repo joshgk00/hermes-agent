@@ -515,7 +515,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- record errors may contain private message data; log only their class
                 # Treat a malformed/poison record as intentionally ignored.
                 # Logging only the exception class avoids leaking message data.
                 logger.warning(
@@ -534,7 +534,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 await self._poll_messages_once()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- authenticated URLs can occur in exceptions; never log their contents
                 # httpx exceptions can include the authenticated query URL, so
                 # never interpolate the exception text here.
                 logger.warning(

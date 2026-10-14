@@ -842,68 +842,6 @@ class GatewayTurnPersistenceMixin:
                                                 self._event_thread_metadata(event, event.source))
             paused.add(typing_pause_key(source.chat_id, metadata))
 
-    async def _hmwa_deliver_turn_response(
-        self, event, source, session_entry, session_key, run_generation,
-        agent_result, agent_messages, response, _footer_line, _intentional_silence,
-    ):
-        """Final delivery decisions: intentional silence, voice reply, streamed-turn media/footer.
-        Returns the text for the adapter to send, or ``None`` when already delivered."""
-        if diagnostic_wake_muted(event):
-            return None
-        # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).
-        if _intentional_silence:
-            logger.info("Suppressing intentional silence marker for session %s", session_entry.session_id)
-            response = ""
-
-        adapter = self._delivery_adapter_for(source)
-        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
-        _streaming_tts_done = adapter is not None and bool(
-            getattr(adapter, "_streaming_tts_turn_completed", lambda *_a, **_k: False)(session_key, run_generation)
-        )
-        if not _streaming_tts_done and self._should_send_voice_reply(
-            event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),
-        ):
-            await self._send_voice_reply(event, response)
-
-        # Streamed responses still need MEDIA: files delivered (chunks carry the tags verbatim). Never
-        # skip when the agent failed: the error text is new content streaming didn't show.
-        if agent_result.get("already_sent") and not agent_result.get("failed"):
-            # The queued-follow-up lane uploads this response's attachments itself; re-scanning here
-            # would upload every file a second time.
-            _footer_captioned = False  # the footer rode the last photo's caption (#74547)
-            if response and adapter and not agent_result.get("media_already_delivered"):
-                # This media completes the user-visible reply: mark it notify-worthy like the
-                # non-streamed attachments (#144897) — in `important` mode it must still ring.
-                _footer_captioned = await self._deliver_media_from_response(
-                    response, event, adapter, footer_line="" if _intentional_silence else _footer_line,
-                    thread_metadata=_mark_notify_metadata(self._event_thread_metadata(event, source)))
-            # An uncertain streamed final is ledgered for marked resend (non-reasoning turns only:
-            # when show_reasoning is on, the answer is not streamed, so this turn is not already_sent).
-            if response and adapter and agent_result.get("delivery_uncertain"):
-                await self._ledger_uncertain_streamed_final(event, session_key, response, adapter)
-            # Streaming delivered the body, but the footer was held back (`not already_sent` gate).
-            if _footer_line and adapter and not _intentional_silence and not _footer_captioned:
-                try:
-                    await adapter.send(source.chat_id, _footer_line, metadata=self._event_thread_metadata(event, source))
-                except Exception as _e:
-                    logger.debug("trailing footer send failed: %s", _e)
-            # Return None so the body isn't sent twice; stash the delivered text on the event for the
-            # /loop and /goal hooks that read the return value.
-            with suppress(Exception):
-                event._streamed_final_response = str(response or "")
-            return None
-
-        return response
-
-    # Chat-side next steps keyed by HTTP status; Hermes commands only (/login is the gateway's own
-    # sign-in, `{relogin}` the profile-aware host equivalent, filled from the turn's agent provider).
-    # Values are catalog keys (``gateway.errors.hint_*``); 401 carries a ``{relogin}`` placeholder.
-    _STATUS_HINTS = {
-        401: "gateway.errors.hint_auth",
-        402: "gateway.errors.hint_quota",
-        529: "gateway.errors.hint_overloaded",
-    }
-
     async def _hmwa_agent_error_reply(self, e, event, source, session_entry, session_key, prepared):
         """``except Exception`` body of the agent turn: stop typing, log, persist the inbound user
         turn once, and build the sanitized user-facing error reply."""

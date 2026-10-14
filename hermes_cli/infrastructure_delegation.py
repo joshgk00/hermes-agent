@@ -3,6 +3,8 @@
 This is a distinct delegated authority, never a synthetic human approval.
 Chief attests the source request and scope; the ledger enforces exact bindings.
 """
+from hermes_cli import infrastructure_reliability_commands
+from hermes_cli import infrastructure_reliability_policy
 import json
 import os
 import time
@@ -66,14 +68,14 @@ def _human_denied(conn, task_id):
 
 def _command_key(plan, command):
     """Canonical SSH argv for replay checks; quote style is not an operation."""
-    argvs, features = ir._all_argvs(command)
+    argvs, features = infrastructure_reliability_commands._all_argvs(command)
     if len(argvs) != 1 or features:
         return ""
     argv = argvs[0]
-    route = ir.load_policy()["routes"][plan["route"]]
+    route = infrastructure_reliability_policy.load_policy()["routes"][plan["route"]]
     for spec in route["mutation_commands"]:
         base = spec["argv"]
-        if ir._spec_verb_matches(argv, spec):
+        if infrastructure_reliability_commands._spec_verb_matches(argv, spec):
             return ir._sha(json.dumps(argv[:len(base)] + [" ".join(argv[len(base):])]))
     return ""
 

@@ -16,6 +16,7 @@ No imports from ``gateway.platforms.base`` or ``gateway.run`` — both import th
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from agent.i18n import t
@@ -203,3 +204,25 @@ async def send_full_command(adapter: Any, chat_id: str, command: str, metadata: 
     raw = getattr(result, "raw_response", None)
     clipped = isinstance(raw, dict) and bool(raw.get("warnings") or raw.get("partial_overflow"))
     return bool(getattr(result, "success", False)) and not clipped
+
+
+@dataclass
+class ExecApprovalPrompt:
+    """One exec-approval prompt, ready for a platform to render natively (see
+    ``BasePlatformAdapter.send_exec_approval``). ``actions`` rows are ``(label, choice, style)``
+    with ``choice`` in ``once`` / ``session`` / ``always`` / ``deny`` — the vocabulary
+    ``approval.gate.resolve_gateway_approval`` accepts — and ``style`` in ``primary`` /
+    ``danger`` / ``""``."""
+    chat_id: str
+    session_key: str
+    text: str
+    actions: list[tuple[str, str, str]]
+    command: str
+    description: str
+    smart_denied: bool
+    request_id: Optional[str] = None
+    metadata: Optional[dict[str, Any]] = None
+
+    @property
+    def choices(self) -> list[str]:
+        return [choice for _, choice, _ in self.actions]

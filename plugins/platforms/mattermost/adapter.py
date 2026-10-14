@@ -458,7 +458,7 @@ class MattermostAdapter(BasePlatformAdapter):
                     "emoji_name": self._EA_REACTIONS[choice][1],
                 })
             except Exception as exc:  # text fallback remains available
-                logger.debug("Mattermost: failed to seed approval reaction %s: %s", choice, exc)
+                logger.debug("Mattermost: failed to seed approval reaction %s: %s", choice, exc, exc_info=True)
         return result
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None,
@@ -762,22 +762,11 @@ class MattermostAdapter(BasePlatformAdapter):
         # A reply rooted on a flat card belongs to the original conversation,
         # not a new session keyed on the bot's post. Reject another user's reply
         # to that card rather than forwarding it as an ordinary instruction.
-        root_card = None
-        if post.get("root_id"):
-            probe = self.build_source(chat_id=channel_id, chat_type=_CHANNEL_TYPE_MAP.get(
-                data.get("channel_type", "O"), "channel"), user_id=sender_id, thread_id=thread_id)
-            self._canonicalize(probe)
-            if probe.profile_route_rejected:
-                return
-            runner = getattr(self, "gateway_runner", None)
-            home = runner._resolve_profile_home_for_source(probe) if runner else None
-            root_card = store_for_home(home).get_by_message_id(post["root_id"])
-            if root_card and root_card.metadata.get("kind") == "mattermost_choice":
-                if root_card.room_id != channel_id or root_card.metadata.get("user_id") != sender_id:
-                    return
-                if root_card.resolved and not replay_card:
-                    return
-                thread_id = root_card.thread_id
+        from plugins.platforms.mattermost.adapter_choices_inbound import resolve_choice_thread
+        thread_id, root_card, allowed = resolve_choice_thread(
+            self, post, data, channel_id, sender_id, thread_id, replay_card)
+        if not allowed:
+            return
         if message_text[:1].isspace() and message_text.lstrip().startswith("/"):
             message_text = message_text.lstrip()
         chat_type = _CHANNEL_TYPE_MAP.get(data.get("channel_type", "O"), "channel")

@@ -760,6 +760,7 @@ def execute_code(
                     and infra.script_carries_mutation(code)
                 )
         except Exception as exc:
+            logger.exception("Infrastructure reliability state lookup failed")
             return tool_error(
                 "Infrastructure reliability state could not be verified, so this "
                 f"script was not run: {exc}"

@@ -42,7 +42,7 @@ def run_protected_foreground(command, env, plan, *, stdin_data, cwd, approval_no
         result = env.execute(command, timeout=plan.effective_timeout, cwd=cwd,
                              stdin_data=stdin_data, protected_output=True,
                              rewrite_compound_background=False, bounded_capture=True)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- protected receiver errors may expose stdin; return only an unknown-outcome marker
         return json.dumps({"output": "", "exit_code": -1,
                            "error": "Protected command execution failed; reconcile by primary readback",
                            "outcome_unknown": True})
