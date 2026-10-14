@@ -1082,7 +1082,23 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
     }, True
 
 
-def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, **ask) -> dict:
+def _grant_human_choice(spec: _GateSpec, session_key: str, description: str,
+                        pattern_key: str, pattern_keys: list[str], choice: str, *,
+                        persist: bool, record_decision: bool, require_once: bool) -> dict:
+    """Only an actual allowed human response can mint decision provenance."""
+    allowed = ("once",) if require_once else ("once", "session", "always")
+    if choice not in allowed:
+        return _denied("BLOCKED: this action requires an explicit one-action approval.",
+                       pattern_key=pattern_key, description=description, outcome="denied", noun=spec.noun)
+    if persist:
+        _persist_choice(session_key, choice, pattern_keys)
+    if spec.user_approved or record_decision:
+        return _user_approved(session_key, description, choice)
+    return _approved()
+
+
+def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, require_once: bool = False,
+                    record_decision: bool = False, **ask) -> dict:
     """The shared decision point every gate reaches once a human would be asked: a detached fork
     (background review, side question, plugin fork) keeps the calling session's CLI/gateway
     context, but nobody watches it, so its request is denied here, before any transport, notifier,
@@ -1093,13 +1109,15 @@ def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, **as
         logger.warning("approval: %s denied in detached fork %s (pattern: %s)", spec.noun, fork, pattern_key)
         return _denied(_FORK_DENIED.format(description=description), pattern_key=pattern_key,
                        description=description, outcome="blocked", noun=spec.noun)
-    return _ask_human(spec, description=description, pattern_key=pattern_key, **ask)
+    return _ask_human(spec, description=description, pattern_key=pattern_key,
+                      require_once=require_once, record_decision=record_decision, **ask)
 
 
 def _ask_human(spec: _GateSpec, *, command: str, description: str,
                pattern_key: str, pattern_keys: list[str],
                session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-               is_ask: bool, smart: bool = False, pending_body=None) -> dict:
+               is_ask: bool, smart: bool = False, pending_body=None,
+               record_decision: bool = False, require_once: bool = False) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
@@ -1123,7 +1141,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     # A command the scanners could not read to the end is approved one run at a time: a session or
     # always grant on its key would wave through every later command that trips the scan budget.
     # A manual-only class (an osascript program that can discard unsaved work) is one run too.
-    one_shot = smart_denied or manual_only or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys
+    one_shot = smart_denied or manual_only or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys or require_once
     allow_permanent = not one_shot
 
     def deny(template: str, outcome: str, **fmt) -> dict:
@@ -1147,18 +1165,15 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                 choice, pattern_key, session_key, "/".join(sorted(CONSENT_ANSWERS)))
             return _denied(_UNRECOGNIZED_ANSWER, pattern_key=pattern_key,
                            description=description, outcome="unrecognized_answer", noun=spec.noun)
-        # A smart-DENY owner override or a manual-only class is always one operation, even if an older
-        # client returns "session" or "always".
-        if not one_shot:
-            _persist_choice(session_key, choice, pattern_keys)
-        if spec.user_approved:
-            return _user_approved(session_key, description, choice)
-        return _approved()
+        return _grant_human_choice(
+            spec, session_key, description, pattern_key, pattern_keys, choice,
+            persist=allow_permanent, record_decision=record_decision, require_once=require_once,
+        )
 
     if spec.transport:
         attempt = _present_with_selected_transport(
             command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
-            session_key=session_key, allow_session=not one_shot, allow_permanent=allow_permanent,
+            session_key=session_key, allow_session=allow_permanent, allow_permanent=allow_permanent,
             surface=approval_context.gateway_approval_surface() if (is_gateway or is_ask) else "cli",
         )
         choice, denied = _transport_choice(attempt, pattern_key=pattern_key, description=description)
@@ -1184,8 +1199,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             data = {
                 "command": display_command, "pattern_key": pattern_key,
                 "pattern_keys": pattern_keys, "description": display_description,
-                "allow_permanent": not one_shot,
-                "allow_session": not one_shot,
+                "allow_permanent": allow_permanent,
+                "allow_session": allow_permanent,
             }
             if smart_denied:
                 data["smart_denied"] = True
@@ -1236,7 +1251,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                        pattern_keys=list(pattern_keys), session_key=session_key, surface="cli")
     approval_context._fire_approval_hook("pre_approval_request", **hook_kwargs)
     choice = prompt_dangerous_approval(prompt_command, prompt_description, allow_permanent=allow_permanent,
-                                       allow_session=not one_shot, smart_denied=smart_denied,
+                                       allow_session=allow_permanent,
+                                       smart_denied=smart_denied,
                                        approval_callback=approval_callback)
     approval_context._fire_approval_hook("post_approval_response", **hook_kwargs, choice=choice)
     if choice == "timeout":
@@ -1297,6 +1313,7 @@ def _run_approval_gate(
     cron_deny_message: str = "", single_query_deny_message: str = "", unattended_deny_message: str = "",
     autoapprove_log_prefix: str, fail_closed_when_no_human: bool = False, no_human_block_message: str = "",
     pattern_keys: list[str] | None = None,
+    record_decision: bool = False, require_once: bool = False,
 ) -> dict:
     """Shared human-approval gate for a flagged action (tool call or write): decision core for
     :func:`request_tool_approval` and the file-tool write gates.
@@ -1319,7 +1336,7 @@ def _run_approval_gate(
     if _yolo_active() or approval_context._get_approval_mode() == "off":
         return _approved()
     session_key = get_current_session_key()
-    if is_approved(session_key, pattern_key):
+    if not require_once and is_approved(session_key, pattern_key):
         return _approved()
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
@@ -1364,6 +1381,7 @@ def _run_approval_gate(
         _ACTION_GATE, command=display_target, description=description, pattern_key=pattern_key,
         pattern_keys=pattern_keys or [pattern_key], session_key=session_key,
         approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+        record_decision=record_decision, require_once=require_once,
     )
 
 
@@ -1442,6 +1460,8 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
     context without an approval bridge fails CLOSED. ``rule_key`` controls the ``[a]lways``
     allowlist grain; when empty it is ``tool_name`` + a hash of ``reason`` so DISTINCT reasons
     on the same tool persist independently. Returns the ``check_dangerous_command`` result shape.
+    Reserved ``infrastructure:`` rules require a fresh once-only response; cached,
+    bypass and unattended results never acquire human-decision provenance.
     """
     description = reason or f"Plugin requires approval for {tool_name}"
     if not rule_key:
@@ -1455,7 +1475,7 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
                 "human decision, so the block stands. Do not retry it by another route; ask the user "
                 "how to proceed when they are available.")
 
-    result = _run_approval_gate(
+    return _run_approval_gate(
         # Namespaced so plugin-rule approvals share the allowlist machinery without ever colliding with a real
         # command pattern key; the display target is a synthetic label for the display/allowlist layer.
         pattern_key=f"plugin_rule:{rule_key}", description=description,
@@ -1468,15 +1488,8 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
         fail_closed_when_no_human=True,
         no_human_block_message=(f"BLOCKED: {subject} but no interactive user or gateway is present "
                                 "to approve it. A plugin flagged this action for human confirmation."),
+        record_decision=True, require_once=rule_key.startswith("infrastructure:"),
     )
-    if (
-        result.get("approved")
-        and not result.get("user_approved")
-        and not is_approval_bypass_active()
-        and can_resolve_human_approval_inline()
-    ):
-        return {**result, **_user_approved(get_current_session_key(), description)}
-    return result
 
 
 # --- Combined pre-exec guard (floors + dangerous command detection) ------------------------------------------------

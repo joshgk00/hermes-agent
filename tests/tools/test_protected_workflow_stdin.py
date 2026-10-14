@@ -117,7 +117,7 @@ else:
 def approve(task, command):
     with kc.connect_closing() as conn:
         return ir.bind_approval(conn, task, command, decision={
-            "user_approved": True, "decision_id": "synthetic-decision",
+            "user_approved": True, "decision_id": "synthetic-decision", "choice": "once",
             "authority": "gateway_authenticated_human", "session_key": "synthetic-session"})
 
 

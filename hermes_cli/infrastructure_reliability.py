@@ -726,6 +726,10 @@ def bind_approval(
             "only an explicit human decision from the existing approval authority can "
             "authorize an infrastructure mutation"
         )
+    if decision.get("choice") != "once":
+        raise InfrastructureReliabilityError(
+            "an infrastructure mutation requires one-action approval, not a broader scope"
+        )
     decision_id = str(decision.get("decision_id") or "").strip()
     if not decision_id:
         raise InfrastructureReliabilityError(

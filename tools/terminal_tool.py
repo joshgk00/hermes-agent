@@ -1710,6 +1710,10 @@ def _infra_begin(command: str, env_type: str, state: dict, verdict: _ApprovalVer
     with kanban_db_connect.connect_closing() as conn:
         if state.get("live") is None:
             decision = verdict.decision
+            if decision and decision.get("choice") != "once":
+                # A fresh broad dangerous-pattern response is not an exact
+                # infrastructure grant; ask the one-action surface instead.
+                decision = None
             if decision is None and not force:
                 import hashlib as _hashlib
                 from tools.approval import request_tool_approval
