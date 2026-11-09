@@ -223,6 +223,86 @@ async def test_secondary_profile_and_thread_are_exactly_bound(tmp_path):
     assert store_for_home(tmp_path / "default").get_by_message_id("card-post") is None
 
 
+def add_legacy_foreign_card(home):
+    # Observed pre-schema Matrix row: no platform, and pre-dataclass field names.
+    store = store_for_home(home)
+    with store._exclusive():
+        rows = store._load()
+        rows["$legacy-event"] = {
+            "decision_id": "D-legacy", "room_id": "!legacy:example.invalid",
+            "message_id": "$legacy-event", "card_body": "Decision: D-legacy",
+            "action_map": {"✅": "approve", "❌": "deny", "🗑": "close", "🗑️": "close"},
+            "created_at": "2026-05-01T00:00:00+00:00", "expires_at": None,
+            "resolved_action": None,
+        }
+        store._save(rows)
+    return rows["$legacy-event"]
+
+
+@pytest.mark.asyncio
+async def test_threaded_recovery_ignores_legacy_foreign_card(tmp_path):
+    adapter, _, home = rig(tmp_path)
+    await card(adapter, home, thread_id="original-root")
+    legacy = add_legacy_foreign_card(home)
+    adapter, runner, _ = rig(tmp_path)
+    runner._delivery_adapter_for = lambda source: adapter
+    events = []
+    async def route(event):
+        events.append(event)
+        await runner._handle_message(event)
+    adapter.handle_message = route
+    with pytest.raises(Recovered):
+        await adapter._handle_ws_event(wire_post("2", root="original-root"))
+    assert events[0].source.thread_id == "original-root"
+    assert events[0].text.endswith("not as a command approval or broker token.")
+    assert "Verbatim user answer:\nProceed" in events[0].text
+    assert events[0].allow_gateway_control is False
+    # A second fresh transport replays the saved answer in the same thread only.
+    adapter, runner, _ = rig(tmp_path)
+    runner._delivery_adapter_for = lambda source: adapter
+    adapter.handle_message = route
+    with pytest.raises(Recovered):
+        await adapter.replay_pending_choice_answers([home])
+    assert events[1].source.thread_id == "original-root"
+    assert events[1].metadata["_mattermost_replay"] is True
+    store = store_for_home(home)
+    saved = store.get_by_message_id("card-post")
+    assert saved is not None and saved.resolved_action == "Proceed"
+    assert store._load()["$legacy-event"] == legacy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["sender", "room", "thread", "expired", "authorization"])
+async def test_threaded_denial_with_legacy_foreign_card(tmp_path, denial):
+    adapter, runner, home = rig(tmp_path)
+    await card(adapter, home, thread_id="original-root")
+    legacy = add_legacy_foreign_card(home)
+    if denial == "expired":
+        store = store_for_home(home)
+        with store._exclusive():
+            rows = store._load()
+            rows["card-post"]["expires_at"] = "2000-01-01T00:00:00+00:00"
+            store._save(rows)
+    if denial == "authorization":
+        runner._is_user_authorized_for_source = lambda source, **kwargs: False
+    events = []
+    async def route(event):
+        events.append(event)
+        if event.metadata.get("_mattermost_card_post"):
+            await runner._handle_message(event)
+    adapter.handle_message = route
+    await adapter._handle_ws_event(wire_post(
+        "2", root="wrong-root" if denial == "thread" else "original-root",
+        sender="other" if denial == "sender" else "owner",
+        room="elsewhere" if denial == "room" else "dm"))
+    store = store_for_home(home)
+    saved = store.get_by_message_id("card-post")
+    assert saved is not None and not saved.resolved
+    assert store.pending_choice_answers() == []
+    assert all(not event.metadata.get("_mattermost_recovery_post") for event in events)
+    assert store._load()["$legacy-event"] == legacy
+
+
 @pytest.mark.asyncio
 async def test_reply_to_card_cannot_turn_slash_text_into_approval(tmp_path):
     adapter, _runner, home = rig(tmp_path)

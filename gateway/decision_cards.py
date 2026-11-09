@@ -135,8 +135,10 @@ class DecisionCardStore:
 
     def cards_for_origin(self, *, platform: str, room_id: str, thread_id: str | None,
                          user_id: str, session_key: str) -> list[DecisionCard]:
-        matches = (self._from_dict(raw) for raw in self._load().values())
-        return [c for c in matches if c.platform == platform and c.room_id == room_id
+        # Foreign legacy rows may predate the dataclass schema; never hydrate them.
+        matches = (self._from_dict(raw) for raw in self._load().values()
+                   if raw.get("platform") == platform)
+        return [c for c in matches if c.room_id == room_id
                 and c.thread_id == thread_id and c.session_key == session_key
                 and c.metadata.get("user_id") == user_id
                 and c.metadata.get("kind") == "mattermost_choice" and not self.is_expired(c)
