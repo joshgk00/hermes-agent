@@ -362,7 +362,7 @@ class Classification:
 
 
 def classify_command(
-    conn, task_id: str, command: str, *, policy=None
+    conn, task_id: str, command: str, *, policy=None, backend: Optional[str] = None
 ) -> Classification:
     """Classify *command* for an enrolled task.
 
@@ -374,6 +374,11 @@ def classify_command(
     plan = latest_plan(conn, task_id)
     policy = policy if policy is not None else infrastructure_reliability_policy.load_policy()
     routes = dict(policy.get("routes") or {})
+    if plan is not None:
+        try:
+            infrastructure_reliability_policy._assert_plan_access(plan, routes)
+        except InfrastructureReliabilityError as exc:
+            return Classification("reject", plan=plan, reason=str(exc))
     argvs, features = infrastructure_reliability_commands._all_argvs(command)
 
     if "unbalanced_quote" in features or "unparsable" in features:
@@ -399,6 +404,11 @@ def classify_command(
         stripped = infrastructure_reliability_commands._strip_shell_tail(argv)
         if stripped is not None:
             candidates.append(stripped)
+
+    try:
+        infrastructure_reliability_policy._assert_local_command_access(routes, candidates, backend=backend)
+    except InfrastructureReliabilityError as exc:
+        return Classification("reject", plan=plan, reason=str(exc))
 
     # Structural matching only: a mapped mutation whose bound argument is
     # wrong is still a mapped mutation, and has to be refused rather than
@@ -560,7 +570,8 @@ def prepare_action(
             f"route {route!r} maps no mutation command; prepare it with "
             "mode 'observe', or map the real command before claiming it works"
         )
-    if action_mode == "mutate" and route_policy["mutation_commands"]:
+    if (action_mode == "mutate" and route_policy["mutation_commands"]
+            and route_policy["access_mode"] != "local"):
         has_secret_access = bool(route_policy["credentials"] and route_policy["loader"])
         has_key_access = bool(
             route_policy["ssh_config"] and route_policy["identity_files"]
@@ -577,12 +588,15 @@ def prepare_action(
     infrastructure_reliability_policy._assert_route_materials(route, route_policy)
     infrastructure_reliability_policy._assert_operation_bindings(route, route_policy, operation)
     fields["operation"] = str(operation or "").strip()
+    snapshot = infrastructure_reliability_policy._plan_policy_snapshot(route_policy)
+    if route_policy["access_mode"] == "local":
+        fields["local_policy_digest"] = _sha(json.dumps(snapshot, sort_keys=True, separators=(",", ":")))
     plan_digest = _sha(json.dumps(fields, sort_keys=True, separators=(",", ":")))
     payload = {
         **fields,
         "plan_digest": plan_digest,
         "prepared_run_id": run_id,
-        "policy": infrastructure_reliability_policy._plan_policy_snapshot(route_policy),
+        "policy": snapshot,
     }
     from hermes_cli import kanban_db as kb
 
@@ -812,6 +826,8 @@ def begin_mutation(
                 or "command is not a mapped mutation for the prepared route"
             )
         plan = classification.plan
+        infrastructure_reliability_policy._assert_plan_access(
+            plan, infrastructure_reliability_policy.load_policy()["routes"], backend=backend)
         run_id = _current_run(conn, task_id)
         if expected_run_id is not None and run_id != int(expected_run_id):
             raise InfrastructureReliabilityError(

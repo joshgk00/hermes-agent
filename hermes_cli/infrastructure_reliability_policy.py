@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 import shlex
+import stat
+import re
 import time
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -210,10 +212,17 @@ def _norm_probe(name: str, raw: Any) -> dict[str, Any]:
     }
 
 
-def _norm_route(name: str, raw: Any, *, defaults: Mapping[str, Any]) -> dict[str, Any]:
+def _norm_route(
+    name: str, raw: Any, *, defaults: Mapping[str, Any], access_mode: str = "remote",
+    local_code: Optional[Mapping[str, Any]] = None
+) -> dict[str, Any]:
     from hermes_cli import infrastructure_reliability as ir
     if not isinstance(raw, Mapping):
         raise ir.InfrastructureReliabilityError(f"route {name!r} must be a mapping")
+    if access_mode not in ("local", "remote"):
+        raise ir.InfrastructureReliabilityError("route_access_modes values must be local or remote")
+    if access_mode == "local":
+        _assert_local_raw(name, raw)
     probes = {
         str(pname): _norm_probe(str(pname), pspec)
         for pname, pspec in dict(raw.get("probes") or {}).items()
@@ -235,7 +244,9 @@ def _norm_route(name: str, raw: Any, *, defaults: Mapping[str, Any]) -> dict[str
         raise ir.InfrastructureReliabilityError(
             f"route {name!r} performs mutations and must require a context probe"
         )
-    return {
+    normalized = {
+        "access_mode": access_mode,
+        "local_code": _norm_local_code(local_code) if access_mode == "local" else None,
         "description": str(raw.get("description") or ""),
         "credentials": [str(x) for x in (raw.get("credentials") or [])],
         "loader": str(raw.get("loader") or ""),
@@ -272,6 +283,64 @@ def _norm_route(name: str, raw: Any, *, defaults: Mapping[str, Any]) -> dict[str
         ),
     }
 
+    if "access_mode" in raw:
+        raise ir.InfrastructureReliabilityError(
+            "set access mode with infrastructure_reliability.route_access_modes, "
+            "not inside immutable route bodies"
+        )
+    if access_mode == "local":
+        _assert_local_route(name, normalized)
+    return normalized
+
+
+def _norm_local_code(raw: Any) -> dict[str, Any]:
+    """Reviewed complete code tree: no import/cache/shadow files outside its pins."""
+    from hermes_cli import infrastructure_reliability as ir
+    if (not isinstance(raw, Mapping) or set(raw) != {"root", "file_sha256"}
+            or not isinstance(raw["root"], str) or not Path(raw["root"]).is_absolute()
+            or not isinstance(raw["file_sha256"], Mapping) or not raw["file_sha256"]):
+        raise ir.InfrastructureReliabilityError("local route needs route_local_code root and complete file_sha256 map")
+    for name, digest in raw["file_sha256"].items():
+        if (not isinstance(name, str) or not name or Path(name).is_absolute()
+                or ".." in Path(name).parts or Path(name).as_posix() != name
+                or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+            raise ir.InfrastructureReliabilityError("local code needs relative canonical file paths and SHA-256 pins")
+    return {"root": raw["root"], "file_sha256": dict(raw["file_sha256"])}
+
+
+def _assert_local_raw(name: str, raw: Mapping[str, Any]) -> None:
+    from hermes_cli import infrastructure_reliability as ir
+    specs = list(raw.get("mutation_commands") or []) + list(raw.get("read_only_commands") or [])
+    for probe in (raw.get("probes") or {}).values():
+        specs.extend(probe.get("commands") or [])
+    if any(not isinstance(spec, Mapping) or spec.get("exact") is not True for spec in specs):
+        raise ir.InfrastructureReliabilityError(f"local route {name!r} requires literal exact: true specs")
+
+
+def _assert_local_route(name: str, route: Mapping[str, Any]) -> None:
+    """Local is a reviewed-program declaration, not a network sandbox."""
+    from hermes_cli import infrastructure_reliability as ir
+    if any(route.get(key) for key in ("credentials", "loader", "ssh_config", "identity_files")):
+        raise ir.InfrastructureReliabilityError(
+            f"local route {name!r} cannot declare credentials, loader, or SSH material"
+        )
+    code = route["local_code"]
+    pinned = {str(Path(code["root"]) / name) for name in code["file_sha256"]}
+    if any(name not in pinned for name in route["required_files"]):
+        raise ir.InfrastructureReliabilityError(f"local route {name!r} required_files must be pinned in its closed code tree")
+    specs = list(route["mutation_commands"]) + list(route["read_only_commands"])
+    for probe in route["probes"].values():
+        specs.extend(probe["commands"])
+    for spec in specs:
+        argv = spec["argv"]
+        if (not argv or not spec["exact"] or spec["remote"] is not None
+                or not Path(argv[0]).is_absolute()
+                or argv[0] not in route["required_files"] or argv[0] not in pinned):
+            raise ir.InfrastructureReliabilityError(
+                f"local route {name!r} requires exact absolute local argv, no remote "
+                "specs, and each executable in required_files"
+            )
+
 
 def load_policy() -> dict[str, Any]:
     """Return the validated protocol policy. Raises on a malformed config."""
@@ -283,9 +352,22 @@ def load_policy() -> dict[str, Any]:
         "approval_request_ttl_seconds": section.get("approval_request_ttl_seconds"),
         "max_attempts": section.get("max_attempts"),
     }
+    raw_routes = dict(section.get("routes") or {})
+    modes = section.get("route_access_modes", {})
+    if (not isinstance(modes, Mapping)
+            or any(name not in raw_routes or mode not in ("local", "remote")
+                   for name, mode in modes.items())):
+        raise ir.InfrastructureReliabilityError(
+            "route_access_modes must map configured route names to local or remote"
+        )
+    code = section.get("route_local_code", {})
+    if (not isinstance(code, Mapping)
+            or any(name not in raw_routes or modes.get(name) != "local" for name in code)):
+        raise ir.InfrastructureReliabilityError("route_local_code may only name explicitly local configured routes")
     routes = {
-        str(name): _norm_route(str(name), spec, defaults=defaults)
-        for name, spec in dict(section.get("routes") or {}).items()
+        str(name): _norm_route(str(name), spec, defaults=defaults,
+                               access_mode=modes.get(name, "remote"), local_code=code.get(name))
+        for name, spec in raw_routes.items()
     }
     return {
         "enabled": bool(section.get("enabled")),
@@ -388,7 +470,8 @@ def _assert_operation_bindings(
 def _plan_policy_snapshot(route_policy: Mapping[str, Any]) -> dict[str, Any]:
     """Snapshot the parts of the route policy the plan is bound to."""
     from hermes_cli import infrastructure_reliability as ir
-    return {
+    snapshot = {
+        "access_mode": route_policy["access_mode"],
         "credentials": list(route_policy["credentials"]),
         "loader": route_policy["loader"],
         "identity_files": list(route_policy["identity_files"]),
@@ -401,3 +484,107 @@ def _plan_policy_snapshot(route_policy: Mapping[str, Any]) -> dict[str, Any]:
         "approval_request_ttl_seconds": route_policy["approval_request_ttl_seconds"],
         "max_attempts": route_policy["max_attempts"],
     }
+    if route_policy["access_mode"] == "local":
+        snapshot["local_binding"] = _local_binding(route_policy)
+    return snapshot
+
+
+def _local_binding(route: Mapping[str, Any]) -> dict[str, Any]:
+    _assert_local_code_files(route["local_code"])
+    hashes = {name: _local_file_hash(name) for name in route["required_files"]}
+    return {"route": dict(route), "file_sha256": hashes}
+
+
+def _local_owner_ids() -> set[int]:
+    from hermes_cli import infrastructure_reliability as ir
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if uid is None:
+        raise ir.InfrastructureReliabilityError("reviewed local code requires POSIX file ownership")
+    return {0, uid}
+
+
+def _assert_local_code_files(code: Mapping[str, Any]) -> None:
+    from hermes_cli import infrastructure_reliability as ir
+    root = Path(code["root"])
+    expected = set(code["file_sha256"])
+    directories = {"."}
+    for name in expected:
+        directories.update(str(parent) for parent in Path(name).parents)
+    try:
+        for name in sorted(directories):
+            directory = root / name
+            meta = directory.lstat()
+            if (not stat.S_ISDIR(meta.st_mode) or meta.st_mode & 0o022
+                    or meta.st_uid not in _local_owner_ids()):
+                raise ValueError("code directory is unsafe")
+            for child in directory.iterdir():
+                relative = str(child.relative_to(root))
+                info = child.lstat()
+                if relative in directories and stat.S_ISDIR(info.st_mode):
+                    continue
+                if relative not in expected or not stat.S_ISREG(info.st_mode):
+                    raise ValueError("code tree has an unreviewed entry")
+        if any(_local_file_hash(str(root / name)) != digest
+               for name, digest in code["file_sha256"].items()):
+            raise ValueError("code hash drift")
+    except (OSError, ValueError) as exc:
+        raise ir.InfrastructureReliabilityError("local code tree or reviewed file hashes changed") from exc
+
+
+def _assert_local_command_access(routes: Mapping[str, Any], candidates: list[list[str]],
+                                 *, backend: Optional[str] = None) -> None:
+    """Even an unprepared context/plan command cannot import unreviewed code."""
+    from hermes_cli import infrastructure_reliability as ir
+    from hermes_cli import infrastructure_reliability_commands as commands
+    for route in routes.values():
+        if route["access_mode"] != "local":
+            continue
+        specs = list(route["mutation_commands"]) + list(route["read_only_commands"])
+        for probe in route["probes"].values():
+            specs.extend(probe["commands"])
+        if any(commands._spec_verb_matches(argv, spec) for argv in candidates for spec in specs):
+            if backend is not None and backend != "local":
+                raise ir.InfrastructureReliabilityError("local route requires the local backend")
+            _assert_local_code_files(route["local_code"])
+
+
+def _local_file_hash(name: str) -> str:
+    """Never block on a FIFO or follow a substituted symlink while pinning code."""
+    from hermes_cli import infrastructure_reliability as ir
+    try:
+        if not Path(name).is_absolute():
+            raise ValueError("required file path is not absolute")
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            meta = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_mode & 0o022
+                    or meta.st_uid not in _local_owner_ids()):
+                raise ValueError("required file is not regular or is writable by others")
+            raw = handle.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                raise ValueError("required file exceeds 16 MiB")
+        return hashlib.sha256(raw).hexdigest()
+    except (OSError, ValueError) as exc:
+        raise ir.InfrastructureReliabilityError(f"local route required file is unsafe or unreadable: {name}") from exc
+
+
+def _assert_plan_access(plan: Mapping[str, Any], routes: Mapping[str, Any],
+                        *, backend: Optional[str] = None) -> None:
+    """Revalidate local plans before classification, evidence, and consumption."""
+    from hermes_cli import infrastructure_reliability as ir
+    frozen = plan.get("policy") or {}
+    current = routes.get(plan["route"]) or {}
+    old_mode = frozen.get("access_mode", "remote")
+    new_mode = current.get("access_mode", "remote")
+    if old_mode != new_mode:
+        raise ir.InfrastructureReliabilityError("route access mode changed; re-prepare the action")
+    if old_mode != "local":
+        return
+    if backend is not None and backend != "local":
+        raise ir.InfrastructureReliabilityError("local route requires the local backend")
+    if not current or frozen.get("local_binding") != _local_binding(current):
+        raise ir.InfrastructureReliabilityError("local route policy or file hashes changed; restore or re-prepare")
+    _assert_route_materials(str(plan["route"]), current)
+    for spec in current["mutation_commands"]:
+        if not os.access(spec["argv"][0], os.X_OK):
+            raise ir.InfrastructureReliabilityError("local route executable is not executable")

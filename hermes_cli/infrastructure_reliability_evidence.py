@@ -199,6 +199,8 @@ def record_terminal_result(
     if classification.plan is None or classification.kind not in {"probe", "mutation"}:
         return None
     plan = classification.plan
+    infrastructure_reliability_policy._assert_plan_access(
+        plan, infrastructure_reliability_policy.load_policy()["routes"], backend=backend)
     run_id = ir._current_run(conn, task_id)
     if expected_run_id is not None and run_id != int(expected_run_id):
         raise ir.InfrastructureReliabilityError(

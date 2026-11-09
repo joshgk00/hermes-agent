@@ -10,8 +10,11 @@ INFRASTRUCTURE_RELIABILITY = {
     "delegation": {
         "enabled": False, "issuer_profiles": [], "routes": [],
         "mandate_reference": "", "ttl_seconds": 3600,
+        "multi_phase_routes": [], "attested_phase_routes": [],
     },
     "max_attempts": 2,
+    "route_access_modes": {},
+    "route_local_code": {},
     "routes": {},
 }
 

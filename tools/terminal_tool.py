@@ -1644,7 +1644,7 @@ def _infra_admit(command: str, *, env_type: str, background: bool, force: bool) 
     with kanban_db_connect.connect_closing() as conn:
         if not infra.applies_to_task(conn, task_id):
             return state
-        seen = infra.classify_command(conn, task_id, command)
+        seen = infra.classify_command(conn, task_id, command, backend=env_type)
         state.update(kind=seen.kind, route=seen.route, plan=seen.plan)
         state["run_id"] = infra.current_run_id(conn, task_id)
         if seen.kind == "reject":

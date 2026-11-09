@@ -21,13 +21,15 @@ def policy():
     value = ir._raw_config().get("delegation") or {}
     if not isinstance(value, dict):
         raise ir.InfrastructureReliabilityError("delegation policy must be a mapping")
-    for name in ("routes", "multi_phase_routes", "issuer_profiles"):
+    for name in ("routes", "multi_phase_routes", "attested_phase_routes", "issuer_profiles"):
         entries = value.get(name, [])
         if not isinstance(entries, list) or any(not isinstance(item, str) or not item.strip()
                                                  for item in entries):
             raise ir.InfrastructureReliabilityError(f"delegation {name} must be a list of names")
     if not set(value.get("multi_phase_routes", [])).issubset(value.get("routes", [])):
         raise ir.InfrastructureReliabilityError("multi-phase routes must also be delegated routes")
+    if not set(value.get("attested_phase_routes", [])).issubset(value.get("routes", [])):
+        raise ir.InfrastructureReliabilityError("attested phase routes must also be delegated routes")
     return value
 
 
@@ -87,6 +89,9 @@ def _prior_phase_block(conn, task_id, plan, command_digest, command_key):
     earlier operation's attempt budget by re-preparing a new plan.
     """
     cfg = policy()
+    if plan["route"] in cfg.get("attested_phase_routes", []):
+        from hermes_cli.infrastructure_phase_attestation import block_reason
+        return block_reason(conn, task_id, plan, command_digest, command_key)
     multi_phase = plan["route"] in cfg.get("multi_phase_routes", [])
     if multi_phase and not plan.get("operation"):
         return "multi-phase delegation requires a named prepared operation"
@@ -153,6 +158,13 @@ def valid(conn, task_id, payload):
         return False
     if payload.get("scope_digest") != scope_digest(conn, task_id):
         return False
+    if plan["route"] in policy().get("attested_phase_routes", []):
+        from hermes_cli.infrastructure_phase_attestation import context, route_digest
+        reviewed = context(conn, task_id)
+        if (payload.get("attestation_scope_digest") != reviewed["scope_digest"]
+                or payload.get("history_digest") != reviewed["history_digest"]
+                or payload.get("route_policy_digest") != route_digest(plan)):
+            return False
     from hermes_cli import kanban_db as kb
     task = kb.get_task(conn, task_id)
     if task is None or (payload.get("assignee_profile")
@@ -169,7 +181,8 @@ def valid(conn, task_id, payload):
 
 
 def authorize(conn, task_id, command, *, source_reference, request_quote,
-              rationale, recovery_evidence, expected_plan_digest):
+              rationale, recovery_evidence, expected_plan_digest,
+              expected_scope_digest=None, expected_history_digest=None):
     from hermes_cli import kanban_db as kb
     issuer = _issuer()
     for name, value in {"source_reference": source_reference, "request_quote": request_quote,
@@ -183,6 +196,15 @@ def authorize(conn, task_id, command, *, source_reference, request_quote,
             raise ValueError("Command is not an opted-in prepared maintenance mutation")
         if plan["plan_digest"] != expected_plan_digest:
             raise ValueError("Prepared plan changed; reassess the current plan")
+        attested = plan["route"] in policy().get("attested_phase_routes", [])
+        history = {}
+        if attested:
+            from hermes_cli.infrastructure_phase_attestation import context, route_digest
+            history = context(conn, task_id)
+            history["route_policy_digest"] = route_digest(plan)
+            if (expected_scope_digest != history["scope_digest"]
+                    or expected_history_digest != history["history_digest"]):
+                raise ValueError("Task scope or phase history changed; reassess before attesting")
         task = kb.get_task(conn, task_id)
         if task.status not in {"ready", "blocked", "triage", "running"}:
             raise ValueError("Task is not eligible for execution")
@@ -216,6 +238,9 @@ def authorize(conn, task_id, command, *, source_reference, request_quote,
             "assignee_profile": task.assignee,
             "target": plan["target"], "candidate": plan["candidate"],
             "operation": plan.get("operation"), "choice": "once", "scope": "one_action",
+            **({"history_digest": history["history_digest"],
+                "attestation_scope_digest": history["scope_digest"],
+                "route_policy_digest": history["route_policy_digest"]} if attested else {}),
             "granted_at": now, "expires_at": now + ttl,
         }
         kb._append_event(conn, task_id, ir.EVENT_APPROVED, payload,
