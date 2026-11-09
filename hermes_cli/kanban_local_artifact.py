@@ -92,26 +92,43 @@ def accept_local_artifact(conn, task_id, *, attachment_id, sha256,
         raise PermissionError("local artifact acceptance is orchestrator-only")
     if not reason.strip() or not actor.strip():
         raise ValueError("explicit local-only scope decision and actor required")
-    task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-    if task is None or task["status"] not in {"blocked", "review", "ready"}:
-        raise ValueError("accept only an inactive blocked/review/ready artifact task")
-    if task["completion_contract"] not in (None, "local-only"):
-        raise ValueError("publication task must satisfy its publication contract")
-    review = conn.execute(
-        "SELECT author FROM task_comments WHERE id=? AND task_id=?",
-        (review_comment_id, task_id),
-    ).fetchone()
-    if review is None:
-        raise ValueError("missing same-task review")
-    receipt = dict(
-        task_fingerprint=_fingerprint(task), attachment_id=attachment_id,
-        sha256=sha256, review_comment_id=review_comment_id,
-        reviewer=review["author"], actor=actor, reason=reason,
-        scope="reviewed-local-artifact", production_verified=False,
-    )
     with kb.write_txn(conn):
+        task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if task is None or task["status"] not in {"blocked", "review", "ready", "done"}:
+            raise ValueError("accept only an inactive blocked/review/ready/done artifact task")
+        if task["completion_contract"] not in (None, "local-only"):
+            raise ValueError("publication task must satisfy its publication contract")
+        review = conn.execute(
+            "SELECT author FROM task_comments WHERE id=? AND task_id=?",
+            (review_comment_id, task_id),
+        ).fetchone()
+        if review is None:
+            raise ValueError("missing same-task review")
+        receipt = dict(
+            task_fingerprint=_fingerprint(task), attachment_id=attachment_id,
+            sha256=sha256, review_comment_id=review_comment_id,
+            reviewer=review["author"], actor=actor, reason=reason,
+            scope="reviewed-local-artifact", production_verified=False,
+        )
+        if task["status"] == "done":
+            prior = conn.execute(
+                "SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT 1",
+                (task_id, EVENT),
+            ).fetchone()
+            if prior is not None:
+                original = json.loads(prior["payload"])
+                # Never refresh an old fingerprint or approval to hide changed scope/bytes.
+                _check(conn, task_id, original)
+                if any(original[key] != receipt[key] for key in (
+                    "task_fingerprint", "attachment_id", "sha256", "review_comment_id", "reviewer",
+                )):
+                    raise ValueError("completed task already accepted a different artifact or review")
+                return original
         path = _check(conn, task_id, receipt)
         kb._append_event(conn, task_id, EVENT, receipt)
+        if task["status"] == "done":
+            # Review completion owns its result/run/history. Acceptance adds only an audit.
+            return receipt
     # The explicit orchestrator acceptance settles local deliverable adequacy;
     # do not ask a text-only goal judge to rediscover facts verified above.
     summary = (
