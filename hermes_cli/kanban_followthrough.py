@@ -396,8 +396,12 @@ def bind_or_raise(conn, task: Any, *, parents: Iterable[str] = ()) -> bool:
             "back to ordinary unmanaged task creation."
         )
 
-    if origin["platform"] in {"tui", "api_server"}:
+    if origin["platform"] == "tui":
         raise FollowThroughUnavailable("follow-through-unavailable: requires a push conversation")
+    if origin["platform"] == "api_server":
+        from hermes_cli.kanban_followthrough_transport import valid_api_origin
+        if not valid_api_origin(origin):
+            raise FollowThroughUnavailable("follow-through-unavailable: API session ownership could not be verified")
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_notify as kbn
 
@@ -459,8 +463,12 @@ def enroll_existing_task(conn, task_id: str, *, origin: dict) -> bool:
         raise FollowThroughUnavailable(
             f"enroll_existing_task: origin missing required field(s): {missing}"
         )
-    if origin["platform"] in {"tui", "api_server"}:
+    if origin["platform"] == "tui":
         raise FollowThroughUnavailable("follow-through-unavailable: requires a push conversation")
+    if origin["platform"] == "api_server":
+        from hermes_cli.kanban_followthrough_transport import valid_api_origin
+        if not valid_api_origin(origin):
+            raise FollowThroughUnavailable("follow-through-unavailable: API session ownership could not be verified")
     with kb.write_txn(conn):
         prior = _origin_event(conn, task_id)
         if prior:
@@ -546,10 +554,13 @@ def repair_canonical_subscription(
 
 
 def _origin_event(conn, task_id: str) -> Optional[dict]:
+    # Request provenance stays immutable; a distinct transfer changes routing.
+    from hermes_cli.kanban_followthrough_transfer import ROUTE_KINDS
+
     row = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? "
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind IN (?, ?) "
         "ORDER BY id DESC LIMIT 1",
-        (task_id, EVENT_ORIGIN_BOUND),
+        (task_id, *ROUTE_KINDS),
     ).fetchone()
     if row is None:
         return None
@@ -909,7 +920,8 @@ def acknowledge(
 # ---------------------------------------------------------------------------
 
 
-def claim_lease(conn, task_id: str, event_id: int, *, owner: str, now: Optional[int] = None) -> bool:
+def claim_lease(conn, task_id: str, event_id: int, *, owner: str, now: Optional[int] = None,
+                expected_origin: Optional[dict] = None) -> bool:
     """Atomically claim the right to attempt a wake for (task_id, event_id).
 
     True on success. False when another owner already holds a live lease.
@@ -924,6 +936,8 @@ def claim_lease(conn, task_id: str, event_id: int, *, owner: str, now: Optional[
     now = int(now if now is not None else time.time())
     expires = now + LEASE_SECONDS
     with kb.write_txn(conn):
+        if expected_origin is not None and _origin_event(conn, task_id) != expected_origin:
+            return False  # A pre-transfer collector cannot wake the former owner.
         current = next((o for o in open_obligations(conn, task_id, now=now)
                         if o["event_id"] == event_id), None)
         if not current or not current["due"]:
@@ -986,10 +1000,12 @@ def _task_ids_bound_to_profiles(conn, profiles: frozenset) -> dict[str, int]:
     """
     if not profiles:
         return {}
+    from hermes_cli.kanban_followthrough_transfer import ROUTE_KINDS
+
     rows = conn.execute(
-        "SELECT task_id, payload FROM task_events WHERE kind = ? AND id IN "
-        "(SELECT MAX(id) FROM task_events WHERE kind = ? GROUP BY task_id)",
-        (EVENT_ORIGIN_BOUND, EVENT_ORIGIN_BOUND),
+        "SELECT task_id, payload FROM task_events WHERE kind IN (?, ?) AND id IN "
+        "(SELECT MAX(id) FROM task_events WHERE kind IN (?, ?) GROUP BY task_id)",
+        (*ROUTE_KINDS, *ROUTE_KINDS),
     ).fetchall()
     out: dict[str, int] = {}
     for row in rows:

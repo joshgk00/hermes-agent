@@ -437,6 +437,14 @@ _SPECS = [
          help="List notification subscriptions (optionally for a single task)"),
     _cmd("followthrough-list", [_arg("task_id", nargs="?"), _json_flag()],
          help="List open coordination obligations, including exhausted wakes"),
+    _cmd("followthrough-route", [_TASK_ID],
+         help="Inspect original request provenance and effective coordinator route as JSON"),
+    _cmd("followthrough-transfer", [
+        _TASK_ID, _arg("--expected-route-event", type=int, required=True),
+        _arg("--to-profile", required=True), _arg("--platform", required=True),
+        _arg("--chat-id", required=True), _arg("--thread-id"),
+        _arg("--evidence", required=True), _json_flag(),
+    ], help="Transfer coordination to an existing active subscription without replaying enrollment"),
     _cmd("followthrough-ack", [
         _TASK_ID, _arg("--event", type=int, required=True),
         _arg("--evidence", required=True),

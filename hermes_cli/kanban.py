@@ -211,7 +211,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
-    "gc", "accept-local-artifact", "followthrough-ack",
+    "gc", "accept-local-artifact", "followthrough-ack", "followthrough-transfer",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -1372,9 +1372,12 @@ from hermes_cli.kanban_local_artifact import command as _cmd_accept_local_artifa
 from hermes_cli.kanban_followthrough_cli import (
     list_command as _cmd_followthrough_list, ack_command as _cmd_followthrough_ack,
 )
+from hermes_cli.kanban_followthrough_transfer import route_command, transfer_command
 
 
 _HANDLERS = {
+    "followthrough-route": route_command,
+    "followthrough-transfer": transfer_command,
     "followthrough-list": _cmd_followthrough_list,
     "followthrough-ack": _cmd_followthrough_ack,
     "accept-local-artifact": _cmd_accept_local_artifact,

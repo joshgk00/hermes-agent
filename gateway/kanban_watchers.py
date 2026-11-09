@@ -414,7 +414,8 @@ class GatewayKanbanWatchersMixin:
         return due
 
     def _followthrough_claim(
-        self, board: Optional[str], task_id: str, event_id: int, owner: str
+        self, board: Optional[str], task_id: str, event_id: int, owner: str,
+        expected_origin: Optional[dict] = None,
     ) -> bool:
         """Sync helper: atomically claim the wake-attempt lease."""
         from hermes_cli import kanban_db as _kb
@@ -423,7 +424,7 @@ class GatewayKanbanWatchersMixin:
         with _kb.pin_first_board_resolution():
             conn = kbc.connect(board=board)
         try:
-            return _ft.claim_lease(conn, task_id, event_id, owner=owner)
+            return _ft.claim_lease(conn, task_id, event_id, owner=owner, expected_origin=expected_origin)
         finally:
             conn.close()
 
@@ -485,6 +486,7 @@ class GatewayKanbanWatchersMixin:
         from gateway.config import Platform
         from gateway.session import SessionSource
         from gateway.wake import deliver_wake
+        from hermes_cli.kanban_followthrough_transport import valid_api_origin
         from hermes_cli import kanban_followthrough as ft
         board, tid, eid = item["board"], item["task_id"], item["event_id"]
         origin = item["origin"]
@@ -508,13 +510,6 @@ class GatewayKanbanWatchersMixin:
         cancelled = False
         ok, error = False, ""
         try:
-            source = SessionSource(
-                platform=Platform(origin["platform"]), chat_id=origin["chat_id"],
-                chat_type=origin.get("chat_type") or "dm",
-                thread_id=origin.get("thread_id") or None,
-                user_id=origin.get("user_id"), user_id_alt=origin.get("user_id_alt"),
-                profile=origin["notifier_profile"], scope_id=_wake_scope_id(adapter, origin),
-            )
             text = render_followthrough_wake(task_id=tid, kind=item["kind"],
                                             event_id=eid, attempt=item["attempts"] + 1)
             text += (f"\nBoard: {board}. Use --board {board} on Kanban commands. "
@@ -531,7 +526,24 @@ class GatewayKanbanWatchersMixin:
             )
             if not getattr(adapter, "supports_async_delivery", True):
                 text += "\n\n" + quiet_prompt
-            await deliver_wake(adapter, text=text, source=source, wake_kind="kanban")
+            if origin.get("platform") == "api_server":
+                if not valid_api_origin(origin):
+                    raise RuntimeError("API follow-through session ownership check failed")
+                from gateway.run import _async_profile_runtime_scope
+                source = SessionSource(platform=Platform.API_SERVER, chat_id=origin["chat_id"],
+                                       profile=origin["notifier_profile"])
+                async with _async_profile_runtime_scope(self._resolve_profile_home_for_source(source)):
+                    await deliver_wake(adapter, text=text, session_id=origin["chat_id"],
+                                       profile=origin["notifier_profile"], wake_kind="kanban")
+            else:
+                source = SessionSource(
+                    platform=Platform(origin["platform"]), chat_id=origin["chat_id"],
+                    chat_type=origin.get("chat_type") or "dm",
+                    thread_id=origin.get("thread_id") or None,
+                    user_id=origin.get("user_id"), user_id_alt=origin.get("user_id_alt"),
+                    profile=origin["notifier_profile"], scope_id=_wake_scope_id(adapter, origin),
+                )
+                await deliver_wake(adapter, text=text, source=source, wake_kind="kanban")
             ok = True
         except asyncio.CancelledError:
             # Shutdown does not prove the turn stopped. Retain the lease until expiry.
@@ -584,12 +596,19 @@ class GatewayKanbanWatchersMixin:
             current = getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name()
             if profile != current and profile not in getattr(self, "_profile_adapters", {}):
                 continue  # Another profile must not consume this owner's retry budget.
-            adapter = self._authorization_adapter(Platform(origin["platform"]), profile)
-            if adapter is None or not adapter_supports_push(adapter):
+            from gateway.kanban_watchers_notifier import _adapter_for_subscription
+            adapter = _adapter_for_subscription(self, Platform(origin["platform"]), origin, profile)
+            if adapter is None:
+                continue
+            if origin.get("platform") == "api_server":
+                from hermes_cli.kanban_followthrough_transport import valid_api_origin
+                if not valid_api_origin(origin):
+                    continue
+            elif not adapter_supports_push(adapter):
                 continue
             owner = f"{current}:{os.getpid()}:{uuid4().hex}"
             if not await _to_thread_process_service(self._followthrough_claim,
-                    item["board"], item["task_id"], item["event_id"], owner):
+                    item["board"], item["task_id"], item["event_id"], owner, origin):
                 continue
             inflight[key] = asyncio.create_task(self._run_followthrough_wake(item, policy, adapter, owner))
             started += 1

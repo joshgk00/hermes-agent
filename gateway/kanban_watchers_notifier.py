@@ -320,6 +320,10 @@ class _Collector:
 
     def _claim_for_sub(self, conn: Any, slug: str, sub: dict) -> Optional[dict]:
         """Claim one subscription's unseen events; None when skipped or nothing new."""
+        from hermes_cli.kanban_followthrough_transport import approvals_only
+        from hermes_cli.kanban_followthrough_transfer import routine_subscription_retired
+        if approvals_only(sub) or routine_subscription_retired(conn, sub):
+            return None
         owner_profile = sub.get("notifier_profile") or None
         platform = (sub.get("platform") or "").lower()
         if platform not in self.active_platforms:
