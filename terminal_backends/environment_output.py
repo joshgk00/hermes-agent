@@ -356,6 +356,7 @@ class _DiscardOutputCollector:
         self.total_chars = 0
         self.seen: set[str] = set()
         self.control_lines: dict[str, str | None] = {}
+        self.control_value: str | None = None
 
     def append(self, text):
         self.total_chars += len(text)
