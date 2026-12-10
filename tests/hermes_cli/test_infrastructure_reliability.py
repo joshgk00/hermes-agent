@@ -154,21 +154,24 @@ class TestCommandAdmission:
             assert "without a prepared action" in reason
 
     @pytest.mark.parametrize(
-        "suffix",
+        ("suffix", "message"),
         [
-            " ; echo done",
-            " && echo done",
-            " | tee /dev/null",
-            " > /dev/null",
-            " &",
+            (" ; echo done", "one simple command"),
+            (" && echo done", "one simple command"),
+            (" | tee /dev/null", "one simple command"),
+            (" > /dev/null", "one simple command"),
+            # A trailing & makes the plan layer promote the call to background; the
+            # admission check then rejects it as a non-foreground enrolled mutation
+            # before the shell-bypass message applies.
+            (" &", "must run in the foreground"),
         ],
     )
-    def test_shell_bypass_shapes_are_rejected(self, fx, suffix):
+    def test_shell_bypass_shapes_are_rejected(self, fx, suffix, message):
         task_id = _make_task()
         _prepare(task_id)
         result = _run(fx, task_id, fx.mutate + suffix)
         assert result["status"] == "blocked"
-        assert "one simple command" in result["error"]
+        assert message in result["error"]
         assert fx.applies() == 0
 
     def test_interpreter_wrapped_mutation_is_rejected(self, fx):

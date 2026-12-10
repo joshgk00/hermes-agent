@@ -57,11 +57,14 @@ def test_run_job_passes_private_limits_to_agent(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler, "_resolve_cron_agent_setup", fake_setup)
     # cron jobs fire through the gateway owner; bind an in-process execution context so the
     # in-process branch runs instead of the RPC transport.
+    import types
+    authority = types.SimpleNamespace(persistence=types.SimpleNamespace(sessions=None))
     monkeypatch.setattr("gateway.session_cron.current_execution",
-                        lambda: (object(), "cron-session", "budget-integration", None))
-    with pytest.raises(_Stop):
-        scheduler.run_job({"id": "budget-integration", "name": "budget", "prompt": "check",
-                           "model": "test-model", "provider": "test-provider"})
+                        lambda: (authority, "cron-session", "budget-integration", None))
+    # v1.0.0 catches agent-setup failures and records them in the run outcome instead of
+    # propagating; the limits must still be visible to the setup path.
+    scheduler.run_job({"id": "budget-integration", "name": "budget", "prompt": "check",
+                       "model": "test-model", "provider": "test-provider"})
     assert captured["agent"]["max_turns"] == 8
     assert captured["fallback_providers"] == []
     assert "fallback_model" not in captured
