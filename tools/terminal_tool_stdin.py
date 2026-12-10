@@ -46,8 +46,7 @@ def run_protected_foreground(command, env, plan, *, stdin_data, cwd, approval_no
         return json.dumps({"output": "", "exit_code": -1,
                            "error": "Protected command execution failed; reconcile by primary readback",
                            "outcome_unknown": True})
-    # Discarded output is not an unknown outcome: the exit code is the outcome signal.
-    unknown = bool(result.get("stdin_error")
+    unknown = bool(result.get("output_withheld") or result.get("stdin_error")
                    or result.get("returncode") in (None, 124, 130))
     return json.dumps({"output": "", "exit_code": result.get("returncode", -1),
                        "error": "Protected command output withheld; reconcile by primary readback" if unknown else None,
