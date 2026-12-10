@@ -165,8 +165,8 @@ def test_transfer_rejects_inflight_and_wrong_session_stamp_without_mutation(hand
     assert "wake in flight" in transfer(tid, route_id)
     with kbc.connect_closing() as conn:
         assert ft.release_lease(conn, tid, eid, owner="real-wake")
-    db = SessionDB(root / "profiles" / PM / "state.db")
-    db.create_session(session_id="other-profile-session", source="api_server", profile_name=CHIEF)
+    db = open_persistence(profile_scope(home=root / "profiles" / PM))
+    seed_session(db, "other-profile-session", "api_server", profile_name=CHIEF)
     db.close()
     with kbc.connect_closing() as conn:
         kbn.add_notify_sub(conn, task_id=tid, platform="api_server", chat_id="other-profile-session",

@@ -515,6 +515,7 @@ async def test_context_overflow_reset_replays_only_into_its_own_new_session(
         restarted, fresh_runner, _ = rig(tmp_path)
         fresh = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
         fresh._db = storage_handle(tmp_path)
+        fresh.peek_session_id(key)  # warm the routing index before lock-held reads
         fresh.route_binding(key)
         fresh_runner.session_store = fresh
         fresh_runner._delivery_adapter_for = lambda source: restarted
@@ -572,6 +573,7 @@ async def test_prepared_reset_crash_and_explicit_route_boundaries(tmp_path, monk
     # A crash before reset leaves the original route (and answer) recoverable.
     restarted = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     restarted._db = storage_handle(tmp_path)
+    restarted.peek_session_id(key)  # warm the routing index before lock-held reads
     assert restarted.route_binding(key) == ("sid", entry.route_incarnation)
     adapter2, runner2, _ = rig(tmp_path)
     runner2.session_store = restarted
@@ -589,6 +591,7 @@ async def test_prepared_reset_crash_and_explicit_route_boundaries(tmp_path, monk
                                expected_route_incarnation=entry.route_incarnation) is None
     fresh = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     fresh._db = storage_handle(tmp_path)
+    fresh.peek_session_id(key)  # warm the routing index before lock-held reads
     fresh.route_binding(key)
     runner2.session_store = fresh
     seen.clear()
@@ -741,6 +744,7 @@ async def test_compression_turn_replays_only_until_success_proof(tmp_path, monke
     restarted, fresh_runner, _ = rig(tmp_path)
     fresh = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     fresh._db = storage_handle(tmp_path)
+    fresh.peek_session_id(key)  # warm the routing index before lock-held reads
     assert fresh.route_binding(key) == ("compressed-child", entry.route_incarnation)
     fresh_runner.session_store = fresh
     fresh_runner._delivery_adapter_for = lambda _source: restarted
@@ -852,6 +856,7 @@ async def test_proxy_terminal_verdict_controls_recovered_answer_receipt(tmp_path
     restarted, fresh_runner, _ = rig(tmp_path)
     fresh = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     fresh._db = storage_handle(tmp_path)
+    fresh.peek_session_id(key)  # warm the routing index before lock-held reads
     assert fresh.route_binding(key) == ("sid", entry.route_incarnation)
     fresh_runner.session_store = fresh
     fresh_runner._delivery_adapter_for = lambda _source: restarted
