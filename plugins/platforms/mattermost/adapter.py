@@ -942,7 +942,7 @@ class MattermostAdapter(BasePlatformAdapter):
             return
         self._approval_post_by_session.pop(str(claimed["session_key"]), None)
         try:
-            from tools.approval import resolve_gateway_approval
+            from approval.gate import resolve_gateway_approval
             count = resolve_gateway_approval(
                 str(claimed["session_key"]), choice, request_id=claimed.get("request_id"))
         except Exception as exc:

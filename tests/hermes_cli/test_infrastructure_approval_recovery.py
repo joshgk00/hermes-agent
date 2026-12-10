@@ -1001,7 +1001,7 @@ print(json.dumps({
             f"os.environ['HERMES_HOME'] = {str(spawn_home)!r}\n"
             "os.environ['HERMES_SESSION_SOURCE'] = 'kanban'\n"
             "os.environ['HERMES_SINGLE_QUERY_SESSION'] = '1'\n"
-            "from tools.approval import can_resolve_human_approval_inline\n"
+            "from approval.gate import can_resolve_human_approval_inline\n"
             "print('INLINE', can_resolve_human_approval_inline())\n"
         )
         out = subprocess.run(

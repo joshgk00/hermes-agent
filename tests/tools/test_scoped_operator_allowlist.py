@@ -3,7 +3,7 @@ import json
 import hermes_yaml as yaml
 
 from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-from tools import approval
+from approval import gate as approval
 
 
 def test_scoped_operator_guard_preserves_profile_and_command_boundaries(tmp_path, monkeypatch):

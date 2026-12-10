@@ -96,8 +96,8 @@ class PresentationAgent:
         self.status_callback("info", "routine status")
         self.background_review_callback("routine memory notification")
         if self.approval:
-            from tools.approval import _gateway_notify_cb
-            from tools.approval_context import get_current_session_key
+            from approval.gate import _gateway_notify_cb
+            from approval.context import get_current_session_key
             notify = _gateway_notify_cb(get_current_session_key())
             assert callable(notify)
             notify({"command": "bounded-operation", "description": "needs human approval",

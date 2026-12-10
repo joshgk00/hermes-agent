@@ -1670,7 +1670,7 @@ def _infra_admit(command: str, *, env_type: str, background: bool, force: bool) 
                     raise _Rejected(_error_json(str(exc), status="blocked"))
                 if delegated is not None:
                     raise _Rejected(json.dumps(delegated, ensure_ascii=False))
-                from tools.approval import can_resolve_human_approval_inline
+                from approval.gate import can_resolve_human_approval_inline
 
                 if not can_resolve_human_approval_inline():
                     try:
@@ -1716,7 +1716,7 @@ def _infra_begin(command: str, env_type: str, state: dict, verdict: _ApprovalVer
                 decision = None
             if decision is None and not force:
                 import hashlib as _hashlib
-                from tools.approval import request_tool_approval
+                from approval.gate import request_tool_approval
 
                 plan = state.get("plan") or {}
                 exact_key = _hashlib.sha256((

@@ -10,13 +10,13 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionStore
-from hermes_state import SessionDB
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 from plugins.platforms.mattermost.adapter import MattermostAdapter
 from plugins.platforms.mattermost.choice_cards import (
     FINAL_CARD_PREFIX, completed_input_owner, register_card, store_for_home,
 )
-from tools import clarify_gateway as clarify
+from approval import clarify_gateway as clarify
 
 
 class Recovered(Exception):
@@ -49,7 +49,7 @@ def rig(tmp_path, *, profile=None):
 
 def persisted_route(tmp_path, runner, source, key):
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    store._db = SessionDB(db_path=tmp_path / "state.db")
+    store._db = storage_handle(tmp_path)
     now = datetime.now(UTC)
     entry = SessionEntry(session_id="sid", session_key=key, created_at=now, updated_at=now,
                          origin=source, platform=Platform.MATTERMOST)
@@ -513,7 +513,7 @@ async def test_context_overflow_reset_replays_only_into_its_own_new_session(
         runner._hmwa_deliver_turn_response.assert_not_awaited()
         restarted, fresh_runner, _ = rig(tmp_path)
         fresh = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-        fresh._db = SessionDB(db_path=tmp_path / "state.db")
+        fresh._db = storage_handle(tmp_path)
         fresh.route_binding(key)
         fresh_runner.session_store = fresh
         fresh_runner._delivery_adapter_for = lambda source: restarted
@@ -534,7 +534,7 @@ async def test_context_overflow_reset_replays_only_into_its_own_new_session(
 
     restarted, fresh_runner, _ = rig(tmp_path)
     restarted_store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    restarted_store._db = SessionDB(db_path=tmp_path / "state.db")
+    restarted_store._db = storage_handle(tmp_path)
     restarted_store.peek_session_id(key)  # load the persisted routing index
     assert restarted_store._entries[key].session_id == reset_id
     fresh_runner.session_store = restarted_store
@@ -570,7 +570,7 @@ async def test_prepared_reset_crash_and_explicit_route_boundaries(tmp_path, monk
         answer_post_id="answer", next_session_id="proposed", next_route_incarnation="proposed-route")
     # A crash before reset leaves the original route (and answer) recoverable.
     restarted = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    restarted._db = SessionDB(db_path=tmp_path / "state.db")
+    restarted._db = storage_handle(tmp_path)
     assert restarted.route_binding(key) == ("sid", entry.route_incarnation)
     adapter2, runner2, _ = rig(tmp_path)
     runner2.session_store = restarted
@@ -587,7 +587,7 @@ async def test_prepared_reset_crash_and_explicit_route_boundaries(tmp_path, monk
                                expected_session_id="sid",
                                expected_route_incarnation=entry.route_incarnation) is None
     fresh = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    fresh._db = SessionDB(db_path=tmp_path / "state.db")
+    fresh._db = storage_handle(tmp_path)
     fresh.route_binding(key)
     runner2.session_store = fresh
     seen.clear()
@@ -739,7 +739,7 @@ async def test_compression_turn_replays_only_until_success_proof(tmp_path, monke
 
     restarted, fresh_runner, _ = rig(tmp_path)
     fresh = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    fresh._db = SessionDB(db_path=tmp_path / "state.db")
+    fresh._db = storage_handle(tmp_path)
     assert fresh.route_binding(key) == ("compressed-child", entry.route_incarnation)
     fresh_runner.session_store = fresh
     fresh_runner._delivery_adapter_for = lambda _source: restarted
@@ -850,7 +850,7 @@ async def test_proxy_terminal_verdict_controls_recovered_answer_receipt(tmp_path
 
     restarted, fresh_runner, _ = rig(tmp_path)
     fresh = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    fresh._db = SessionDB(db_path=tmp_path / "state.db")
+    fresh._db = storage_handle(tmp_path)
     assert fresh.route_binding(key) == ("sid", entry.route_incarnation)
     fresh_runner.session_store = fresh
     fresh_runner._delivery_adapter_for = lambda _source: restarted

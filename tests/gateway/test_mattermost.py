@@ -436,7 +436,7 @@ class TestMattermostExecApprovalReactions:
     async def test_authorized_reaction_resolves_exact_choice_once(
             self, monkeypatch, emoji_name, choice):
         resolved = MagicMock(return_value=1)
-        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolved)
+        monkeypatch.setattr("approval.gate.resolve_gateway_approval", resolved)
         checked = []
         self.adapter.set_authorization_check(
             lambda user_id, chat_type, chat_id: checked.append((user_id, chat_type, chat_id)) or user_id == "owner")
@@ -470,8 +470,8 @@ class TestMattermostExecApprovalReactions:
     async def test_confirmation_uses_posted_prompt_canonical_root(
             self, monkeypatch, channel_type, reply_mode, thread_id, emoji_name, choice, label):
         """Exercise real send/resolution with a transport that rejects reply-to-reply roots."""
-        from tools import approval
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval import gate as approval
+        from approval.gateway_wait import _ApprovalEntry
 
         posts = {
             "source_root": {"id": "source_root", "channel_id": "channel_1", "root_id": ""},
@@ -536,8 +536,8 @@ class TestMattermostExecApprovalReactions:
 
     @pytest.mark.asyncio
     async def test_reaction_resolves_the_bound_request_not_an_older_request(self):
-        from tools import approval
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval import gate as approval
+        from approval.gateway_wait import _ApprovalEntry
 
         older = _ApprovalEntry({"command": "older"})
         selected = _ApprovalEntry({"command": "computer_use: key cmd+l"})
@@ -561,7 +561,7 @@ class TestMattermostExecApprovalReactions:
 
     @pytest.mark.asyncio
     async def test_failed_resolution_rearms_prompt_without_acknowledging(self, monkeypatch):
-        monkeypatch.setattr("tools.approval.resolve_gateway_approval", MagicMock(side_effect=RuntimeError("boom")))
+        monkeypatch.setattr("approval.gate.resolve_gateway_approval", MagicMock(side_effect=RuntimeError("boom")))
         self.adapter.set_authorization_check(lambda *_args: True)
         self.adapter._api_post = AsyncMock()
         self._arm()
@@ -574,7 +574,7 @@ class TestMattermostExecApprovalReactions:
 
     @pytest.mark.asyncio
     async def test_stale_reaction_with_no_pending_approval_does_not_acknowledge(self, monkeypatch):
-        monkeypatch.setattr("tools.approval.resolve_gateway_approval", MagicMock(return_value=0))
+        monkeypatch.setattr("approval.gate.resolve_gateway_approval", MagicMock(return_value=0))
         self.adapter.set_authorization_check(lambda *_args: True)
         self.adapter._api_post = AsyncMock()
         self._arm()
@@ -587,7 +587,7 @@ class TestMattermostExecApprovalReactions:
     @pytest.mark.asyncio
     async def test_expired_reaction_is_pruned_without_resolution(self, monkeypatch):
         resolved = MagicMock(return_value=1)
-        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolved)
+        monkeypatch.setattr("approval.gate.resolve_gateway_approval", resolved)
         self.adapter.set_authorization_check(lambda *_args: True)
         self._arm()
         self.adapter._approval_reaction_state["approval_post"]["expires_at"] = time.monotonic() - 1
@@ -602,7 +602,7 @@ class TestMattermostExecApprovalReactions:
     @pytest.mark.parametrize("user_id", ["intruder", "bot_user_id"])
     async def test_rejects_unauthorized_and_bot_users(self, monkeypatch, user_id):
         resolved = MagicMock(return_value=1)
-        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolved)
+        monkeypatch.setattr("approval.gate.resolve_gateway_approval", resolved)
         self.adapter.set_authorization_check(lambda *_args: False)
         self._arm()
 
@@ -619,7 +619,7 @@ class TestMattermostExecApprovalReactions:
     async def test_unrelated_reaction_does_not_consume_prompt(
             self, monkeypatch, emoji_name, post_id):
         resolved = MagicMock(return_value=1)
-        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolved)
+        monkeypatch.setattr("approval.gate.resolve_gateway_approval", resolved)
         self.adapter.set_authorization_check(lambda *_args: True)
         self._arm()
 

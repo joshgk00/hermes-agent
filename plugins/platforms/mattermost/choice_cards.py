@@ -95,7 +95,7 @@ def choice_value(card: DecisionCard, text: str, *, anchored: bool) -> str | None
         return None
     choices = card.metadata.get("choices") or []
     if card.metadata.get("multi_select"):
-        from tools.clarify_gateway import _ClarifyEntry, _coerce_text_response_detailed
+        from approval.clarify_gateway import _ClarifyEntry, _coerce_text_response_detailed
         entry = _ClarifyEntry("", card.session_key or "", card.metadata["question"], choices, True)
         value, _ = _coerce_text_response_detailed(entry, stripped)
         if value is not None:
