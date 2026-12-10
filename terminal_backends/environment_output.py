@@ -354,6 +354,8 @@ class _DiscardOutputCollector:
     """Protected receiver output never reaches retention, disk spills, hooks or logs."""
     def __init__(self):
         self.total_chars = 0
+        self.seen: set[str] = set()
+        self.control_lines: dict[str, str | None] = {}
 
     def append(self, text):
         self.total_chars += len(text)
