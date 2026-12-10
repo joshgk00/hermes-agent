@@ -10,6 +10,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionStore
+from persistence.conversation.sessions import NewSession
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 from plugins.platforms.mattermost.adapter import MattermostAdapter
@@ -699,7 +700,7 @@ async def test_compression_turn_replays_only_until_success_proof(tmp_path, monke
     runner._hmwa_resolve_session = AsyncMock(return_value=(source, entry, key))
     runner._hmwa_prepare_turn = AsyncMock(return_value=(prepared, None))
     async def compressed(*_args, **_kwargs):
-        sessions._db.ensure_session("compressed-child", source="mattermost")
+        sessions._db.sessions.create(NewSession(session_id="compressed-child", source="mattermost"))
         entry.session_id = "compressed-child"
         sessions._save()
         return "Done", False, [
@@ -760,7 +761,7 @@ async def test_proxy_terminal_verdict_controls_recovered_answer_receipt(tmp_path
     source = adapter.build_source(chat_id="dm", chat_type="dm", user_id="owner")
     key = "lane:default:dm:"
     sessions, entry = persisted_route(tmp_path, runner, source, key)
-    sessions._db.ensure_session("sid", source="mattermost")
+    sessions._db.sessions.create(NewSession(session_id="sid", source="mattermost"))
     await card(adapter, home)
     with pytest.raises(Recovered):
         await adapter._handle_ws_event(wire_post("Other: wait for backup", post_id="answer"))
