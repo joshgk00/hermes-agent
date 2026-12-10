@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import time as _time_module
 import run_agent
 from run_agent import AIAgent
 from agent.error_classifier import FailoverReason
@@ -51,10 +52,16 @@ class TestExecuteToolCalls:
         tc2 = _mock_tool_call(name="web_search", arguments="{}", call_id="c2")
         mock_msg = _mock_assistant_msg(content="", tool_calls=[tc1, tc2])
         messages = []
+        # Patch the time module object only inside agent.tool_executor, not the process-global
+        # time module: the environment-probe thread legitimately sleeps in subprocess waits,
+        # and a global sleep mock counts those as violations on a loaded machine.
+        tool_executor_time = MagicMock(wraps=_time_module)
+        tool_executor_time.sleep = MagicMock()
         with (
             patch("tools.calls.handle_function_call", return_value="ok") as mock_hfc,
-            patch("agent.tool_executor.time.sleep") as mock_sleep,
+            patch("agent.tool_executor.time", tool_executor_time),
         ):
+            mock_sleep = tool_executor_time.sleep
             agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
         assert mock_hfc.call_count == 2
         mock_sleep.assert_not_called()

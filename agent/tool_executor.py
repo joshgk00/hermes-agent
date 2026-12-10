@@ -903,7 +903,7 @@ def _observation_timeout_message(
         manifest = _ringer_run_manifest(str(function_args.get("command") or ""))
         if manifest:
             recovery += f" For this Ringer invocation, inspect persisted run state for manifest {manifest!r}."
-    return f"Tool observation deadline expired for '{function_name}' after {suffix}. {recovery}"
+    return f"Tool '{function_name}' observation timed out after {suffix}. {recovery}"
 
 
 # Tools whose call blocks on a long-running operation that supervises its own liveness: no generic
