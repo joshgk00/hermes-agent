@@ -351,17 +351,40 @@ class _BoundedOutputCollector:
             return self._scrubber.held_back() + self._trail if self._scrubber is not None else ""
 
 class _DiscardOutputCollector:
-    """Protected receiver output never reaches retention, disk spills, hooks or logs."""
-    def __init__(self):
+    """Protected receiver output never reaches retention, disk spills, hooks or logs.
+
+    Harness control lines (the pipe-status marker) are the wrapper's own bytes, not receiver
+    output, so they do not count toward ``total_chars``; otherwise every protected run --
+    including a silent one -- reads as output-withheld and is recorded as an unknown outcome."""
+    def __init__(self, trailing_markers: tuple[str, ...] = ()):
         self.total_chars = 0
         self.seen: set[str] = set()
         self.control_lines: dict[str, str | None] = {}
         self.control_value: str | None = None
+        self._markers = tuple(m for m in trailing_markers if m)
+        self._pending = ""
 
     def append(self, text):
-        self.total_chars += len(text)
+        if not self._markers:
+            self.total_chars += len(text)
+            return
+        buf = self._pending + text
+        parts = buf.split("\n")
+        self._pending = parts.pop()
+        for i, line in enumerate(parts):
+            if any(line.startswith(mk) for mk in self._markers):
+                # The marker line is printed with a leading newline, which was counted as an
+                # empty line by the previous iteration; undo that charge.
+                if i > 0 and parts[i - 1] == "":
+                    self.total_chars -= 1
+                continue
+            self.total_chars += len(line) + 1
 
     def render(self, *, suffix=""):
+        if self._pending:
+            line, self._pending = self._pending, ""
+            if not any(line.startswith(mk) for mk in self._markers):
+                self.total_chars += len(line)
         return ""
 
     def close_spill(self):
@@ -377,7 +400,7 @@ def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "",
     effectively unbounded so internal consumers keep full-fidelity output. *trailing_markers* and
     *watch* matter only to the bounded (masking) collector: see ``_BoundedOutputCollector``."""
     if getattr(proc, "_hermes_protected_output", False):
-        return _DiscardOutputCollector()
+        return _DiscardOutputCollector(trailing_markers)
     if not bounded_capture:
         return _BoundedOutputCollector(_UNBOUNDED_CAPTURE_CHARS, control_marker=control_marker)
     scrubber = ExactValueStreamScrubber()  # bound to this profile here, not on the drain thread
