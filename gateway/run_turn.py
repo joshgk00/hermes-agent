@@ -141,6 +141,10 @@ def hygiene_no_commit_reason(agent) -> str:
     return "in-place commit did not complete"
 
 
+from gateway.run_turn_prepare import GatewayTurnPrepareMixin
+from gateway.run_background import GatewayBackgroundMixin
+from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
+from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
 from gateway.run_turn_choices import GatewayChoiceTurnMixin
 
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin, GatewayChoiceTurnMixin):
