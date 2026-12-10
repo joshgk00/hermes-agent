@@ -15,7 +15,7 @@ def server_for(create, monkeypatch, register):
     server = HermesACPAgent(session_manager=SimpleNamespace(create_session=create))
     server._session_response_fields = AsyncMock(return_value={})
     server._schedule_mcp_late_refresh = Mock()
-    monkeypatch.setattr("tools.mcp_tool_discovery.register_mcp_servers", register)
+    monkeypatch.setattr("tools.mcp.manager.register_mcp_servers", register)
     return server
 
 

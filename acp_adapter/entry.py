@@ -212,9 +212,14 @@ def main(argv: list[str] | None = None) -> None:
 
         # MCP discovery and execution belong to the gateway daemon; this process is a viewer.
         agent = HermesACPAgent()
-        if catalog is not None:
-            agent.session_manager._startup_catalog_process = catalog
-        agent.session_manager.preload_default_model_state()
+        # The default viewer agent attaches to the gateway daemon and carries no
+        # session manager of its own; the in-process agent (explicit session_manager)
+        # gets the catalog preload.
+        agent_sm = getattr(agent, "session_manager", None)
+        if agent_sm is not None:
+            if catalog is not None:
+                agent_sm._startup_catalog_process = catalog
+            agent_sm.preload_default_model_state()
 
         async def serve():
             # MCP and execution belong to the daemon. Close only this viewer, while

@@ -27,7 +27,7 @@ async def test_cancelled_host_never_publishes_tools_or_masks_agent_failure(monke
     server._refresh_session_mcp_tools = Mock()
     server._schedule_mcp_late_refresh = Mock()
     server._session_response_fields = AsyncMock(return_value={})
-    monkeypatch.setattr("tools.mcp_tool_discovery.register_mcp_servers", register)
+    monkeypatch.setattr("tools.mcp.manager.register_mcp_servers", register)
     bridge = [McpServerStdio(name="host", command="fixture", args=[], env=[])]
     with pytest.raises(ValueError if agent_fails else asyncio.CancelledError) as caught:
         await server.new_session("/tmp", bridge)

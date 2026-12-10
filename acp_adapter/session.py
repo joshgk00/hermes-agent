@@ -686,8 +686,8 @@ class SessionManager:
                     provider = healed
                     base_url = ""
                     api_mode = None
-                else:
-                    provider = ""
+                # No heal: keep the recorded provider so resolution fails closed instead of
+                # rebuilding on the config-default endpoint (#142714); _restore refuses the row.
             elif provider.lower().startswith("custom:") and has_named_custom_provider(provider):
                 base_url = ""
                 api_mode = None

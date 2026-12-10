@@ -401,7 +401,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         # target provider's credentials are used is exactly the key/endpoint mismatch of #139908.
         current_norm = str(current_provider or "").strip().lower()
         target_norm = str(target_provider or "").strip().lower()
-        if keep_endpoint and current_norm and target_norm == current_norm and not target_norm.startswith("custom:"):
+        if keep_endpoint and current_norm and target_norm == current_norm:
             from hermes_cli.runtime_provider import is_foreign_provider_endpoint
             current_base_url = getattr(state.agent, "base_url", None)
             if not is_foreign_provider_endpoint(target_provider, current_base_url):
