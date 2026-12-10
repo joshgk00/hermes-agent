@@ -1120,7 +1120,7 @@ class GatewayTurnProgressMixin:
         """``AgentNotice`` -> ``notification.show`` for local viewers (the TUI's payload)."""
         from gateway.warning_notifications import is_diagnostic_notice, render_notification
         ctx = self._ctx
-        if ctx.quiet_progress or ctx.mute_notification_reply or not self._status_live() or not str(notice.text or "").strip():
+        if getattr(ctx, "quiet_progress", False) or ctx.mute_notification_reply or not self._status_live() or not str(notice.text or "").strip():
             return
         render_notification(lambda: self._publish_execution("notification.show", {
             "text": str(notice.text).strip(), "level": notice.level, "kind": notice.kind,
@@ -1195,7 +1195,7 @@ class GatewayTurnProgressMixin:
         from gateway.run_status_filter import status_chat_type
         from gateway.warning_notifications import is_warning_status, render_notification
         ctx = self._ctx
-        if ctx.quiet_progress or ctx.mute_notification_reply or not self._status_live():
+        if getattr(ctx, "quiet_progress", False) or ctx.mute_notification_reply or not self._status_live():
             return
         # Lifecycle diagnostics (including provider fallback notices) are UI affordances for a
         # human caller. Sending them to a known bot peer can create a new inbound turn and a loop.

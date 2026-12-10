@@ -337,7 +337,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     def _setup_stream_consumer(self, platform_key):
         ctx = self._ctx
-        if ctx.quiet_progress or ctx.mute_notification_reply:
+        if getattr(ctx, "quiet_progress", False) or ctx.mute_notification_reply:
             return None, None, None, False
         stream_consumer = None
         # The streaming-TTS consumer is created on the outer loop thread before run_sync launches;
@@ -483,7 +483,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.run import render_notice_line
         from gateway.warning_notifications import is_diagnostic_notice, render_notification
         from gateway.bot_peer_notices import automatic_notices_allowed
-        if (self._ctx.quiet_progress or self._ctx.mute_notification_reply or not self._status_live()
+        if (getattr(self._ctx, "quiet_progress", False) or self._ctx.mute_notification_reply or not self._status_live()
                 or not automatic_notices_allowed(self._ctx.source)):
             return
         # A usage-window limit line repeats the turn's own reply, which carries the sentence and the
@@ -530,7 +530,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 if live is not None:
                     live.event_stream.publish(session_id, {"text": str(message)}, event_type="review.summary")
                 return
-            if not ctx.quiet_progress and self._status_live():
+            if not getattr(ctx, "quiet_progress", False) and self._status_live():
                 self._send_status_text(
                     message,
                     _interim_metadata(_non_conversational_metadata(ctx._status_thread_metadata, platform=ctx.source.platform)),
@@ -559,7 +559,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     time.sleep(0.05)
                 deliver(message)
                 return
-            if ctx.quiet_progress or not self._status_live():
+            if getattr(ctx, "quiet_progress", False) or not self._status_live():
                 return
             if not release_evt.is_set():
                 with pending_lock:
@@ -654,7 +654,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
         agent.thinking_progress = ctx._thinking_enabled
-        if ctx.quiet_progress or ctx.mute_notification_reply:
+        if getattr(ctx, "quiet_progress", False) or ctx.mute_notification_reply:
             # Controls and operational event/step callbacks remain wired. These
             # presentation callbacks are rebound on every next turn.
             agent.tool_progress_callback = None

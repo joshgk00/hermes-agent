@@ -85,7 +85,8 @@ def load_config():
 
 
 def load_config_readonly():
-    return _config_mod.load_config_readonly()
+    frozen = _FROZEN_RUNTIME_CONFIG.get()
+    return copy.deepcopy(frozen) if frozen is not None else _config_mod.load_config_readonly()
 
 
 def get_compatible_custom_providers(config=None):
