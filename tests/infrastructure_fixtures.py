@@ -37,8 +37,8 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kb_connect
 from hermes_cli import kanban_db_dispatch as kb_dispatch
 from hermes_cli import kanban_db_notify as kbn
-from tools import approval as approval_mod
-from tools import approval_context
+from approval import gate as approval_mod
+from approval import context as approval_context
 from tools.terminal_tool import terminal_tool
 
 
@@ -733,10 +733,10 @@ os.environ["HERMES_HOME"] = {home!r}
 os.environ["HERMES_KANBAN_TASK"] = {task!r}
 os.environ["HERMES_GATEWAY_SESSION"] = "1"
 os.environ["HERMES_SESSION_KEY"] = "infra-test-session"
-from tools import approval as approval_mod
+from approval import gate as approval_mod
 from tools.terminal_tool import terminal_tool
 
-from tools import approval_context
+from approval import context as approval_context
 approval_context._get_approval_timeout = lambda: 10
 key = approval_mod.get_current_session_key()
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 def resolve_protected_stdin(provider, state, *, env, env_type, background, pty, promoted):
     """Resolve only after security and exact authorization, before attempt consumption."""
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
     from tools import kanban_tools as kt
     from hermes_cli import infrastructure_reliability as ir
     from hermes_cli import kanban_db_connect

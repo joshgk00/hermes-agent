@@ -16,7 +16,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kc
 from tools import terminal_tool as tt
 from tools.registry import registry
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools import interrupt
 
 
