@@ -80,14 +80,26 @@ def _redact(text: str) -> str:
     return _EMAIL_RE.sub("[REDACTED]", _PHONE_RE.sub("[REDACTED]", text))
 
 
+_CREDENTIAL_TAIL_RE = re.compile(
+    r"((?:[?&]|^)(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|auth)=)[^&\"']*",
+    re.IGNORECASE,
+)
+
+
 def _safe_error(exc: BaseException, server_url: Optional[str]) -> str:
     """Log/SendResult text for a REST failure. Every request URL carries ``?password=`` and
     httpx's HTTPStatusError text embeds that URL, so query credentials are masked here: the
     default log redaction leaves URL query params alone. Empty text falls back to the type name
     so the base-layer timeout guard can still match it (#78183)."""
     from agent.redact import redact_sensitive_text
-    return (describe_proxy_error(exc, env_proxy_for_redaction(server_url))
-            or redact_sensitive_text(str(exc), force=True, redact_url_credentials=True) or type(exc).__name__)
+    text = (describe_proxy_error(exc, env_proxy_for_redaction(server_url))
+            or redact_sensitive_text(str(exc), force=True, redact_url_credentials=True)
+            or type(exc).__name__)
+    # The generic redactor stops credential values at whitespace; an exception string can trail
+    # free text after a URL-embedded secret. Drop everything after a credential key up to the
+    # next URL boundary so the remainder can never reach the log.
+    text = _CREDENTIAL_TAIL_RE.sub(r"\1" + "***", text)
+    return text
 
 
 def check_bluebubbles_requirements() -> bool:
