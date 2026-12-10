@@ -188,7 +188,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Capture the launch session id so post-run compression publication is identity-guarded
             # (a /new may move session_entry.session_id while the old run is still unwinding).
             _run_start_session_id = session_entry.session_id
-            _run_start_route_incarnation = session_entry.route_incarnation
+            _run_start_route_incarnation = getattr(session_entry, "route_incarnation", None)
             if (getattr(event, "_heartbeat_session_id", None) and source.platform == Platform.MATTERMOST
                     and self.session_store.route_binding(session_key) != (_run_start_session_id, _run_start_route_incarnation)):
                 return None  # preparation yielded across an explicit route boundary
@@ -266,7 +266,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return None
             if (agent_result.get("compression_exhausted")
                     and self.session_store.route_binding(session_key) !=
-                    (session_entry.session_id, session_entry.route_incarnation)):
+                    (session_entry.session_id, getattr(session_entry, "route_incarnation", None))):
                 return None
             transcript_persisted = await self._hmwa_persist_turn_transcript(
                 event=event, source=source, session_entry=session_entry, session_key=session_key,

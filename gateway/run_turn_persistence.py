@@ -788,10 +788,13 @@ class GatewayTurnPersistenceMixin:
     ):
         """``_hmwa_deliver_turn_response``, then, for a usage-window refusal, the limit offer: the limit
         sentence is the reply, and the button follows it once it lands."""
+        extra_kwargs = {}
+        if original_route is not None or origin_owner is not None:
+            extra_kwargs = {"original_route": original_route, "origin_owner": origin_owner}
         delivered = await self._hmwa_deliver_turn_response(
             event, source, session_entry, session_key, run_generation,
             agent_result, agent_messages, response, footer_line, intentional_silence,
-            original_route=original_route, origin_owner=origin_owner,
+            **extra_kwargs,
         )
         if (delivered or agent_result.get("already_sent")) and not intentional_silence:
             self._note_bot_reply(source)

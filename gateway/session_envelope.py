@@ -35,6 +35,10 @@ _WHATSAPP_METADATA = frozenset({'whatsapp_native_type', 'whatsapp_native', 'what
 _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'contact', 'contacts',
                                    'reaction', 'poll', 'pollUpdate'})
 _WHATSAPP_NATIVE_MAX_BYTES = 16 * 1024
+_MATTERMOST_METADATA = frozenset({
+    '_mattermost_card_post', '_mattermost_card_anchored',
+    '_mattermost_replay', '_mattermost_recovery_post',
+})
 _MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filenames')
 
 
@@ -44,8 +48,27 @@ def _native_metadata(event):
     metadata = event.metadata
     if not metadata:
         return {}
-    if (not isinstance(metadata, dict) or event.source.platform.value != 'whatsapp'
-            or not set(metadata) <= _WHATSAPP_METADATA):
+    if not isinstance(metadata, dict):
+        return None
+    platform_value = event.source.platform.value
+    if platform_value == 'mattermost':
+        if not set(metadata) <= _MATTERMOST_METADATA:
+            return None
+        projected = {}
+        for key in ('_mattermost_card_post', '_mattermost_recovery_post'):
+            if key in metadata:
+                val = metadata[key]
+                if val is not None and not (isinstance(val, str) and 0 < len(val) <= 128):
+                    return None
+                projected[key] = val
+        for key in ('_mattermost_card_anchored', '_mattermost_replay'):
+            if key in metadata:
+                val = metadata[key]
+                if val is not None and type(val) is not bool:
+                    return None
+                projected[key] = val
+        return projected
+    if platform_value != 'whatsapp' or not set(metadata) <= _WHATSAPP_METADATA:
         return None
     kind, native = metadata.get('whatsapp_native_type'), metadata.get('whatsapp_native')
     if (kind is not None and not (isinstance(kind, str) and 0 < len(kind) <= 64)

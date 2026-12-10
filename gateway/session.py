@@ -805,8 +805,9 @@ def build_session_key(
     thread_part = [thread_id] if thread_id else []
     parts += user_part + thread_part if is_dm else thread_part + user_part
     key = ":".join(str(part) for part in parts)
-    if source.session_partition:
-        digest = hashlib.sha256(str(source.session_partition).encode()).hexdigest()[:20]
+    session_partition = getattr(source, "session_partition", None)
+    if session_partition:
+        digest = hashlib.sha256(str(session_partition).encode()).hexdigest()[:20]
         return f"{key}:internal:{digest}"
     return key
 
