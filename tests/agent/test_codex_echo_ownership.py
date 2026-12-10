@@ -8,6 +8,8 @@ from agent.codex_runtime import _persist_projected_messages
 from agent.message_metadata import append_message
 from agent.session_persistence import SessionPersistenceMixin
 from agent.transports.codex_event_projector import CodexEventProjector
+import json
+
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_session
@@ -55,12 +57,13 @@ def test_only_submitted_leading_echo_is_excluded(tmp_path, platform_id, projecti
 
 @pytest.mark.parametrize("completed", [False, True])
 def test_codex_final_projection_proves_only_completed_gateway_input(tmp_path, completed):
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session(session_id="proof", source="mattermost", model="codex")
+        seed_session(db, "proof", "mattermost", model="codex")
         agent = SessionPersistenceMixin()
         agent.session_id = "proof"
         agent._session_db = db
+        agent.persistence = db
         agent._session_db_created = True
         agent._last_flushed_db_idx = 0
         agent._session_persist_lock = threading.RLock()
@@ -72,8 +75,10 @@ def test_codex_final_projection_proves_only_completed_gateway_input(tmp_path, co
             submitted_user_text="question", final_text="done", interrupted=False,
             error=None if completed else "interrupted")
         assert _persist_projected_messages(agent, turn, messages)
-        assistant = db.get_messages_as_conversation("proof")[-1]
-        assert (assistant.get("display_metadata") or {}).get("gateway_completed_input_owner") == (
-            "origin-owner" if completed else None)
+        assistant = conversation(db, "proof")[-1]
+        meta = assistant.get("display_metadata") or {}
+        if isinstance(meta, str):
+            meta = json.loads(meta)
+        assert meta.get("gateway_completed_input_owner") == ("origin-owner" if completed else None)
     finally:
         db.close()

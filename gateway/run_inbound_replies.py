@@ -2,6 +2,7 @@
 from __future__ import annotations
 from typing import Optional
 from gateway.platforms.event import MessageEvent
+from gateway.config import Platform
 from gateway.session import SessionSource
 
 class GatewayRepliesMixin:
