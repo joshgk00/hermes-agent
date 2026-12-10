@@ -1098,6 +1098,8 @@ def _validate_task_skills(assignee, skills, *, workspace=None) -> None:
                 relative = str(skill_md.parent.relative_to(root))
                 if name not in disabled and relative not in disabled and skill_matches_platform(frontmatter):
                     available.update({name, relative, relative.replace("/", ":", 1)})
+        if not has_named_profiles and not available:
+            return
         missing = [name for name in requested if name not in available]
         if missing:
             raise TaskSkillConfigurationError(assignee, missing)
