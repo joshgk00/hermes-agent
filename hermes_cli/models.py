@@ -9,7 +9,6 @@ Origin module; cohesive clusters live in siblings and are re-imported here so
 from __future__ import annotations
 
 import contextvars
-import copy
 import gzip
 import json
 import logging
@@ -879,12 +878,12 @@ def _get_provider_config_dict(provider: str) -> dict[str, Any]:
     if not key:
         return {}
     try:
-        from hermes_cli.config import load_config_readonly
-        providers_cfg = load_config_readonly().get("providers", {})
+        from hermes_cli.config import load_config
+        providers_cfg = load_config().get("providers", {})
         if isinstance(providers_cfg, dict):
             entry = providers_cfg.get(key) or providers_cfg.get(key.lower())
             if isinstance(entry, dict):
-                return copy.deepcopy(entry)
+                return entry
     except _CONFIG_ERRORS:
         pass
     return {}
@@ -893,10 +892,10 @@ def _get_provider_config_dict(provider: str) -> dict[str, Any]:
 def _get_model_config_dict() -> dict[str, Any]:
     """Return the main model config mapping, or an empty dict."""
     try:
-        from hermes_cli.config import load_config_readonly
-        model_cfg = load_config_readonly().get("model", {})
+        from hermes_cli.config import load_config
+        model_cfg = load_config().get("model", {})
         if isinstance(model_cfg, dict):
-            return copy.deepcopy(model_cfg)
+            return model_cfg
     except Exception:
         pass
     return {}

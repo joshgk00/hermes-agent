@@ -138,7 +138,9 @@ def prepare_catalog_process(*, enabled: bool):
                 process = subprocess.Popen(
                     [str(launcher), '--run-module', 'acp_adapter.catalog_worker'],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    text=True, encoding='utf-8', start_new_session=True)
+                    text=True, encoding='utf-8',
+                    start_new_session=True,  # detached-spawn: ok — dedicated ACP catalog worker process group, explicitly closed by CatalogProcess.close()
+                )
                 prepared = CatalogProcess(process, home)
             except OSError:
                 logger.debug('ACP catalog process unavailable; using the normal picker')

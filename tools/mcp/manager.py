@@ -624,8 +624,11 @@ def _register_mcp_servers(servers: dict[str, dict], *, on_schemas_ready=None) ->
         logger.info("MCP: registered %d already-connected server(s) into this profile scope", scoped_healed)
     if not new_servers:
         return _registration._existing_tool_names()
-    new_servers, lazy_registered, lazy_server_count = _register_lazy_from_cache(
-        new_servers, prime_eager=on_schemas_ready is not None)
+    if on_schemas_ready is not None:
+        new_servers, lazy_registered, lazy_server_count = _register_lazy_from_cache(
+            new_servers, prime_eager=True)
+    else:
+        new_servers, lazy_registered, lazy_server_count = _register_lazy_from_cache(new_servers)
     if on_schemas_ready is not None:
         with _store.lock:
             all_cached = all(_server_key(name) in _cached_connect_events for name in new_servers)

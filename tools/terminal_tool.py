@@ -1837,6 +1837,8 @@ def _shell_command_segments(command: str) -> list[list[str]]:
 
 def _ringer_run_manifest(command: str) -> str | None:
     """Return a real Ringer run's manifest argv, excluding diagnostic modes."""
+    if "ringer.py" not in command:
+        return None
     for segment in _shell_command_segments(command):
         argv = list(segment)
         while argv and _SHELL_ASSIGNMENT_RE.match(argv[0]):
