@@ -435,7 +435,7 @@ class GatewayTurnPersistenceMixin:
                 candidate_id = None
                 choice_post = (getattr(event, "metadata", None) or {}).get("_mattermost_recovery_post") if event is not None else None
                 if source.platform == Platform.MATTERMOST and event is not None:
-                    from hermes_state_ids import new_session_id
+                    from session_rules.session_ids import new_session_id
                     from plugins.platforms.mattermost.choice_cards import store_for_home
                     from uuid import uuid4
                     card_store = store_for_home(self._resolve_profile_home_for_source(source))

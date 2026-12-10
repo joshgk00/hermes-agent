@@ -12,7 +12,8 @@ from gateway.run import GatewayRunner
 from hermes_cli import kanban as cli, kanban_db as kb, kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn, kanban_followthrough as ft
 from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 CHIEF = "chief-of-staff"
 PM = "project-manager"
@@ -33,8 +34,8 @@ def handoff(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / CHIEF))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    db = SessionDB(root / "profiles" / PM / "state.db")
-    db.create_session(session_id=SESSION, source="api_server", profile_name=PM)
+    db = open_persistence(profile_scope(home=root / "profiles" / PM))
+    seed_session(db, SESSION, "api_server", profile_name=PM)
     db.close()
     kb.init_db()
     with kbc.connect_closing() as conn:

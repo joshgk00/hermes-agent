@@ -33,7 +33,6 @@ def test_invalid_budget_rejected(limit):
 def test_run_job_passes_private_limits_to_agent(tmp_path, monkeypatch):
     import json
     from cron import scheduler
-    from hermes_state import SessionDB
     observed = {}
     cfg = {"model": {"default": "test-model", "provider": "test-provider"},
            "agent": {"max_turns": 90},
@@ -44,7 +43,7 @@ def test_run_job_passes_private_limits_to_agent(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_MODEL", "test-model")
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(scheduler, "_guard_job_credential_exfil", lambda job: None)
-    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", list)
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", list)
     monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
         lambda **kw: {"api_key": "test", "provider": "test-provider", "base_url": None})
     class Agent:
