@@ -805,8 +805,10 @@ class TestHeadlessIdentityIsTheProductionOne:
         assert pid == 4242
         assert recorded["kwargs"]["stdin"] is subprocess.DEVNULL
         cmd = recorded["cmd"]
-        assert "chat" in cmd
-        assert cmd[cmd.index("chat") + 1] == "-q"
+        # The worker is not a `hermes chat` subprocess: it is the detached
+        # kanban worker client (owner-profile client), portable across profiles.
+        assert "hermes_cli.kanban_worker_client" in cmd
+        assert "-m" in cmd
         env = recorded["kwargs"]["env"]
         assert env["HERMES_SESSION_SOURCE"] == "kanban"
         assert env["HERMES_KANBAN_TASK"] == task_id

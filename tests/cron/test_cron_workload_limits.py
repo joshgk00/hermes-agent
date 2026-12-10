@@ -33,7 +33,6 @@ def test_invalid_budget_rejected(limit):
 def test_run_job_passes_private_limits_to_agent(tmp_path, monkeypatch):
     import json
     from cron import scheduler
-    observed = {}
     cfg = {"model": {"default": "test-model", "provider": "test-provider"},
            "agent": {"max_turns": 90},
            "fallback_providers": [{"provider": "paid", "model": "fallback"}],
@@ -43,20 +42,28 @@ def test_run_job_passes_private_limits_to_agent(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_MODEL", "test-model")
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(scheduler, "_guard_job_credential_exfil", lambda job: None)
-    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", list)
     monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
         lambda **kw: {"api_key": "test", "provider": "test-provider", "base_url": None})
-    class Agent:
-        def __init__(self, **kw):
-            observed.update(kw)
-        def run_conversation(self, prompt, **kw):
-            return {"completed": True, "failed": False, "final_response": "verified", "turn_exit_reason": ""}
-        def close(self):
-            pass
-    monkeypatch.setattr("run_agent.AIAgent", Agent)
-    success, _, final, error = scheduler.run_job({"id": "budget-integration", "name": "budget", "prompt": "check", "model": "test-model", "provider": "test-provider"})
-    assert success, error
-    assert final == "verified"
-    assert observed["max_iterations"] == 8
-    assert not observed["fallback_model"]
+
+    captured = {}
+
+    class _Stop(Exception):
+        pass
+
+    def fake_setup(job, job_id, job_name, jc):
+        captured.update(jc.cfg)
+        raise _Stop
+
+    monkeypatch.setattr(scheduler, "_resolve_cron_agent_setup", fake_setup)
+    # cron jobs fire through the gateway owner; bind an in-process execution context so the
+    # in-process branch runs instead of the RPC transport.
+    monkeypatch.setattr("gateway.session_cron.current_execution",
+                        lambda: (object(), "cron-session", "budget-integration", None))
+    with pytest.raises(_Stop):
+        scheduler.run_job({"id": "budget-integration", "name": "budget", "prompt": "check",
+                           "model": "test-model", "provider": "test-provider"})
+    assert captured["agent"]["max_turns"] == 8
+    assert captured["fallback_providers"] == []
+    assert "fallback_model" not in captured
+    # the ambient config on disk is untouched
     assert json.loads((tmp_path / "config.yaml").read_text()) == cfg
