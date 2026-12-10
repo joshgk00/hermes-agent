@@ -82,6 +82,7 @@ class _OpenAIProxy:
             if not any(k.lower() == "authorization" for k in headers):
                 headers["Authorization"] = omit
             kwargs["default_headers"] = headers
+            return _keyless_variant(_load_openai_cls())(*args, **kwargs)
         return _load_openai_cls()(*args, **kwargs)
 
     def __instancecheck__(self, obj):
@@ -89,6 +90,26 @@ class _OpenAIProxy:
 
     def __repr__(self):
         return "<lazy openai.OpenAI proxy>"
+
+
+_KEYLESS_VARIANTS: dict = {}
+
+
+def _keyless_variant(cls):
+    """Return an OpenAI/AsyncOpenAI subclass that tolerates a missing Authorization header.
+
+    openai>=2.54 raises TypeError in ``_validate_headers`` when no Authorization header is
+    resolvable, even when ``default_headers`` omits it. Keyless local endpoints (custom
+    providers configured with the ``no-key-required`` sentinel) must send no Authorization
+    header at all; this relaxes only that one validation.
+    """
+    sub = _KEYLESS_VARIANTS.get(cls)
+    if sub is None:
+        sub = type(f"_Keyless{cls.__name__}", (cls,), {
+            "_validate_headers": lambda self, headers, custom_headers: None,
+        })
+        _KEYLESS_VARIANTS[cls] = sub
+    return sub
 
 
 OpenAI = _OpenAIProxy()
@@ -4506,7 +4527,8 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
             inferred = ""
         headers = _endpoint_default_headers(sync_base_url, inferred, is_vision=is_vision, xai=True)
     headers = {**(headers or {}), **configured_default_headers(sync_client)}
-    if async_kwargs.get("api_key") == "no-key-required" and not any(k.lower() == "authorization" for k in headers):
+    keyless = async_kwargs.get("api_key") == "no-key-required"
+    if keyless and not any(k.lower() == "authorization" for k in headers):
         from openai import omit
         headers["Authorization"] = omit
     if headers:
@@ -4516,6 +4538,8 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     # Hermes owns the auxiliary retry/timeout budget; disable SDK-internal retries.
     # See #54465.
     async_kwargs.setdefault("max_retries", 0)
+    if keyless:
+        return _keyless_variant(AsyncOpenAI)(**async_kwargs), model
     return AsyncOpenAI(**async_kwargs), model
 
 
