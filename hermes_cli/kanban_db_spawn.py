@@ -18,12 +18,15 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     import hermes_cli.kanban_db_dispatch as _retained_facade
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
+    from hermes_cli.kanban_worker_preflight import refuse_unresolved_model
+    refuse_unresolved_model(task, workspace, board)  # raises before a worker exists when no model can
 
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
     profile_arg = normalize_profile_name(task.assignee)
 
     from agent.secret_scope import is_multiplex_active
+    from hermes_cli.kanban_worker_env import worker_client_env
     from terminal_backends.local import _is_routed_home, build_subprocess_env, strip_launch_profile_env
 
     try:
@@ -47,6 +50,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
             scrub_secrets=is_multiplex_active() or routed,
             inherit_profile_home=True,
         )
+    if routed:
+        env = worker_client_env(env, profile_home)
     from hermes_cli import kanban_db_connect
     from hermes_cli.infrastructure_reliability import is_enrolled
 
@@ -152,7 +157,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
             stdout=log_f,
             stderr=_retained_facade.subprocess.STDOUT,
             env=env,
-            start_new_session=True,
+            start_new_session=True,  # detached-spawn: ok — restart-safe kanban worker, must survive the dispatcher
             creationflags=_retained_facade.subprocess.CREATE_NO_WINDOW if _retained_facade._kb._IS_WINDOWS else 0,
         )
     except FileNotFoundError:

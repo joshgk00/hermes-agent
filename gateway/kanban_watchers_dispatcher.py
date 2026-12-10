@@ -46,8 +46,8 @@ class _DispatcherSettings:
     reconcile_orphans: bool
     default_assignee: Optional[str]
     max_in_progress_per_profile: Optional[int]
-    runtime_progress_grace_seconds: int
-    runtime_hard_ceiling_multiplier: float
+    runtime_progress_grace_seconds: int = 0
+    runtime_hard_ceiling_multiplier: float = 1.0
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:

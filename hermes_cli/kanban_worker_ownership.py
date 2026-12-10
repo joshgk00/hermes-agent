@@ -34,6 +34,8 @@ def worker_conflict(conn, task_id):
         pid = row["worker_pid"]
         if not pid or not (row["claim_lock"] or "").startswith(kb._host_prefix()):
             continue
+        if not kb._pid_alive(pid):
+            continue
         try:
             process = psutil.Process(pid)
             if process.status() == psutil.STATUS_ZOMBIE:

@@ -1,9 +1,8 @@
 """The iteration-exhaustion bridge carries the current worker run fence."""
 from unittest.mock import MagicMock, patch
 from tests.agent import test_run_agent as agent_fixtures
-from tests.agent.test_run_agent import (
-    _mock_tool_call, _mock_response, TestRunConversation as _AgentSetup,
-)
+from tests.agent.test_run_agent import _mock_tool_call, _mock_response
+from tests.agent.test_run_agent_conversation import TestRunConversation as _AgentSetup
 
 agent = agent_fixtures.agent
 

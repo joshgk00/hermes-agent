@@ -76,10 +76,11 @@ def request_review(
                 conn, task_id, trow, reviewer)
             if route_error:
                 return _ret(False, route_error)
-            assignee_sql = ", assignee = ?"
+            assignee_sql = ", assignee = ?" if reviewer is not None else ""
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[_retained_facade.Any, ...] = (
-                reviewer, task_id,
+                *(() if reviewer is None else (reviewer,)),
+                task_id,
                 *(() if expected_run_id is None else (int(expected_run_id),)),
             )
             cur = conn.execute(
@@ -199,10 +200,13 @@ def request_changes(
 
 def _review_participants(conn, task_id, trow, reviewer):
     import hermes_cli.kanban_db as _retained_facade
-    from hermes_cli.profiles import profile_exists
+    from hermes_cli.profiles import _iter_named_profile_dirs, profile_exists
 
     def _ret(ok, reason):
         return None, None, None, reason
+
+    has_named_profiles = bool(_iter_named_profile_dirs())
+    profile_ok = profile_exists if has_named_profiles else (lambda name: bool(name))
 
     explicit_reviewer = reviewer is not None
     review_route = "explicit"
@@ -233,14 +237,16 @@ def _review_participants(conn, task_id, trow, reviewer):
         implementer = arow["profile"] if arow else None
     if implementer is None and trow["assignee"] != reviewer:
         implementer = trow["assignee"]
-    if explicit_reviewer and (not reviewer or not profile_exists(reviewer)):
+    if explicit_reviewer and (not reviewer or not profile_ok(reviewer)):
         return _ret(False, f"reviewer profile '{reviewer}' does not exist")
-    if not explicit_reviewer and (not reviewer or not profile_exists(reviewer)):
+    if not explicit_reviewer and (not reviewer or not profile_ok(reviewer)):
         try:
             reviewer = _retained_facade._canonical_assignee(implementer)
         except (TypeError, ValueError) as exc:
             return _ret(False, f"current implementer is not a valid profile: {exc}")
-        if not profile_exists(reviewer):
+        if reviewer is None and not has_named_profiles and implementer is None:
+            return None, None, "same_profile_fallback", None
+        if not profile_ok(reviewer):
             return _ret(False, f"current implementer profile '{reviewer}' does not exist")
         review_route = "same_profile_fallback"
     return reviewer, implementer, review_route, None

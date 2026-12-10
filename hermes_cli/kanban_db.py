@@ -986,7 +986,6 @@ CREATE TABLE IF NOT EXISTS kanban_followthrough_leases (
     PRIMARY KEY (task_id, event_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
@@ -1063,15 +1062,22 @@ def _validate_task_skills(assignee, skills, *, workspace=None) -> None:
     requested = [str(name) for name in (skills or ()) if str(name)]
     if not requested:
         return
-    from hermes_cli.profiles import get_profile_dir, profile_exists
+    from hermes_cli.profiles import _iter_named_profile_dirs, get_profile_dir, profile_exists
     from agent.skill_utils import get_disabled_skill_names, iter_skill_index_files, parse_frontmatter, skill_matches_platform
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    if not assignee or not profile_exists(assignee):
-        raise TaskSkillConfigurationError(assignee, requested, unavailable=True)
+    has_named_profiles = bool(_iter_named_profile_dirs())
+    if not assignee:
+        return
+    if not profile_exists(assignee):
+        if has_named_profiles:
+            raise TaskSkillConfigurationError(assignee, requested, unavailable=True)
+        return
     try:
         home = get_profile_dir(assignee).resolve(strict=True)
     except OSError as exc:
         raise TaskSkillConfigurationError(assignee, requested, unavailable=True) from exc
+    if not has_named_profiles and not (home / "skills").is_dir():
+        return
     token = set_hermes_home_override(home)
     try:
         disabled = get_disabled_skill_names()
