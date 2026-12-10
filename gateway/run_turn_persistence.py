@@ -784,12 +784,14 @@ class GatewayTurnPersistenceMixin:
     async def _deliver_turn_response_then_limit_offer(
         self, event, source, session_entry, session_key, run_generation,
         agent_result, agent_messages, response, footer_line, intentional_silence,
+        *, original_route=None, origin_owner=None,
     ):
         """``_hmwa_deliver_turn_response``, then, for a usage-window refusal, the limit offer: the limit
         sentence is the reply, and the button follows it once it lands."""
         delivered = await self._hmwa_deliver_turn_response(
             event, source, session_entry, session_key, run_generation,
             agent_result, agent_messages, response, footer_line, intentional_silence,
+            original_route=original_route, origin_owner=origin_owner,
         )
         if (delivered or agent_result.get("already_sent")) and not intentional_silence:
             self._note_bot_reply(source)
@@ -841,6 +843,15 @@ class GatewayTurnPersistenceMixin:
             metadata = typing_metadata_for_turn(adapter, source.chat_id, self._reply_anchor_for_event(event),
                                                 self._event_thread_metadata(event, event.source))
             paused.add(typing_pause_key(source.chat_id, metadata))
+
+    # Chat-side next steps keyed by HTTP status; Hermes commands only (/login is the gateway's own
+    # sign-in, `{relogin}` the profile-aware host equivalent, filled from the turn's agent provider).
+    # Values are catalog keys (``gateway.errors.hint_*``); 401 carries a ``{relogin}`` placeholder.
+    _STATUS_HINTS = {
+        401: "gateway.errors.hint_auth",
+        402: "gateway.errors.hint_quota",
+        529: "gateway.errors.hint_overloaded",
+    }
 
     async def _hmwa_agent_error_reply(self, e, event, source, session_entry, session_key, prepared):
         """``except Exception`` body of the agent turn: stop typing, log, persist the inbound user
