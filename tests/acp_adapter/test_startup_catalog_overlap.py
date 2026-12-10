@@ -40,7 +40,7 @@ def test_picker_preload_runs_off_thread_with_profile_scope(monkeypatch):
     agent = SimpleNamespace(model="chosen", provider="openrouter", base_url="https://endpoint.invalid",
                             _acp_model_state_preload=(route, result))
     monkeypatch.setattr(server, "build_model_state", lambda *args: pytest.fail("picker fetched twice"))
-    actual = server.HermesACPAgent()._build_model_state(SessionState("one", agent, model="chosen"))
+    actual = server.HermesACPAgent(session_manager=SimpleNamespace())._build_model_state(SessionState("one", agent, model="chosen"))
     assert actual is picker
     assert len(actual.available_models) == 2
     assert agent._acp_model_state_preload is None
@@ -57,7 +57,7 @@ def test_changed_agent_route_ignores_preload_without_waiting(monkeypatch):
         return SessionModelState(current_model_id="openrouter:new", available_models=[])
 
     monkeypatch.setattr(server, "build_model_state", build)
-    picker = server.HermesACPAgent()._build_model_state(SessionState("one", agent, model="new"))
+    picker = server.HermesACPAgent(session_manager=SimpleNamespace())._build_model_state(SessionState("one", agent, model="new"))
     assert picker.current_model_id == "openrouter:new"
     assert seen == [("new", "openrouter", "https://new.invalid")]
     assert not pending.done()
@@ -72,6 +72,6 @@ def test_failed_preload_keeps_existing_current_model_fallback(monkeypatch):
     with pytest.raises(RuntimeError, match="catalog unavailable"):
         result.result(timeout=2)
     agent = SimpleNamespace(model="chosen", provider="openrouter", base_url="", _acp_model_state_preload=(route, result))
-    picker = server.HermesACPAgent()._build_model_state(SessionState("one", agent, model="chosen"))
+    picker = server.HermesACPAgent(session_manager=SimpleNamespace())._build_model_state(SessionState("one", agent, model="chosen"))
     assert picker.current_model_id == "openrouter:chosen"
     assert [row.model_id for row in picker.available_models] == ["openrouter:chosen"]

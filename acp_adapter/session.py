@@ -530,13 +530,17 @@ class SessionManager:
             # named custom provider leaves on agent.provider cannot be re-resolved on resume (#139908).
             # Fall back to the healed route recorded at build time.
             if key == "provider":
-                value = getattr(state.agent, "provider_route", None) or provider or getattr(state.agent, key, None)
+                value = getattr(state.agent, "provider_route", None)
+                if not isinstance(value, str) or not value.strip():
+                    value = provider
+                if not isinstance(value, str) or not value.strip():
+                    value = getattr(state.agent, "provider", None)
             elif key == "base_url":
                 value = base_url or getattr(state.agent, key, None)
             else:
                 value = getattr(state.agent, key, None)
-            if value:
-                session_meta[key] = value.strip() if isinstance(value, str) else value
+            if isinstance(value, str) and value.strip():
+                session_meta[key] = value.strip()
 
         try:
             if persistence.sessions.get(state.session_id) is None:
