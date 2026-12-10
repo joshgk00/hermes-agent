@@ -177,7 +177,7 @@ def test_build_model_state_resolves_bare_custom_to_named_provider(tmp_path, monk
         base_url="http://192.168.1.87:8080/v1",
     )
     state = SimpleNamespace(session_id="s1", cwd=".", model="deepseek-v4-1-flash", agent=agent)
-    picker = HermesACPAgent()._build_model_state(state)
+    picker = HermesACPAgent(session_manager=SimpleNamespace())._build_model_state(state)
 
     assert seen == [("deepseek-v4-1-flash", "custom:maple", "http://192.168.1.87:8080/v1")]
     assert picker is not None

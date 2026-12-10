@@ -402,11 +402,12 @@ def is_foreign_provider_endpoint(provider: Optional[str], base_url: Optional[str
 
     A persisted session route that pairs one provider with another's endpoint is left over from a
     switch that kept the old URL (openai-codex + the Nous Portal URL sent the Codex slug to the Portal).
-    Only registered providers are judged: a custom or proxy URL is never another provider's canonical one.
+    Custom/unknown providers own the URL they were configured with, but a URL matching a *built-in*
+    provider's canonical endpoint (e.g. a leaked Codex URL on a custom provider) is still foreign.
     """
     pconfig = PROVIDER_REGISTRY.get(str(provider or "").strip().lower())
     url = str(base_url or "").strip().rstrip("/")
-    if pconfig is None or not url or url == (pconfig.inference_base_url or "").rstrip("/"):
+    if not url or (pconfig is not None and url == (pconfig.inference_base_url or "").rstrip("/")):
         return False
     return any(url == (other.inference_base_url or "").rstrip("/") for other in PROVIDER_REGISTRY.values())
 
