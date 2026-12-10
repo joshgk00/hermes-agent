@@ -123,6 +123,39 @@ def _parse_model_config(mc: Any) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
+def _agent_str_attr(agent: Any, key: str) -> str:
+    value = getattr(agent, key, None)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _resolve_persisted_provider(agent: Any, *, base_url: str = "", model: str = "") -> str:
+    """Return a routable provider identity for persistence/display.
+
+    Named custom endpoints resolve at runtime to ``agent.provider == "custom"``, which
+    is not routable on restore. Recover ``custom:<name>`` from ``requested_provider``
+    or configured endpoints/models before persisting.
+    """
+    provider = _agent_str_attr(agent, "provider")
+    if provider.lower() != "custom":
+        return provider
+    requested = _agent_str_attr(agent, "requested_provider").lower()
+    if requested.startswith("custom:"):
+        try:
+            from hermes_cli.runtime_provider import is_routable_provider
+            if is_routable_provider(requested):
+                return requested
+        except Exception:
+            logger.debug("ACP custom requested_provider routability check failed", exc_info=True)
+    try:
+        from hermes_cli.runtime_provider import canonical_custom_identity
+        healed = canonical_custom_identity(base_url=base_url or None, model=model or None)
+        if healed:
+            return healed
+    except Exception:
+        logger.debug("ACP custom provider identity lookup failed", exc_info=True)
+    return provider
+
+
 def _session_info(sid: str, cwd: str, model: Any, history_len: int, title: Any, preview: Any,
                   updated_at: Any) -> dict[str, Any]:
     return {"session_id": sid, "cwd": cwd, "model": model, "history_len": history_len,
@@ -228,6 +261,56 @@ class SessionManager:
         # The storage interface handle on the same store file; every session read and write goes through it.
         self._persistence = _store_handle(db)
         self._cwd_backfilled = False
+        self._startup_model_preload = None
+        self._startup_catalog_process = None
+        self._startup_catalog_snapshot = None
+
+    def preload_default_model_state(self) -> None:
+        """Overlap the first model catalog with core imports, after credential hydration."""
+        from hermes_cli.config import load_config
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        from acp_adapter.model_catalog import preload_model_state
+        from hermes_constants import hermes_home_key
+
+        try:
+            config = load_config()
+            model_cfg = config.get("model")
+            if isinstance(model_cfg, dict):
+                model, provider = str(model_cfg.get("default") or ""), model_cfg.get("provider")
+            else:
+                model, provider = str(model_cfg or "").strip(), None
+            runtime = resolve_runtime_provider(requested=provider, target_model=model or None)
+            if not runtime.get("provider"):
+                return
+            preload_requested = str(runtime.get("requested_provider") or provider or "").strip().lower()
+            preload_provider = preload_requested if preload_requested.startswith("custom:") else runtime["provider"]
+            prepared = self._startup_catalog_process.claim(config) if self._startup_catalog_process is not None else None
+            preload = (preload_model_state(model, preload_provider, runtime.get("base_url"), prepared=prepared)
+                       if prepared is not None else preload_model_state(model, preload_provider, runtime.get("base_url")))
+            with self._lock:
+                self._startup_model_preload = (hermes_home_key(), config, time.monotonic(), preload)
+                self._startup_catalog_snapshot = self._startup_catalog_process if prepared is not None else None
+        except Exception:
+            logger.debug("ACP default model preload unavailable; session will resolve normally", exc_info=True)
+
+    def _take_startup_model_preload(self, model, provider, base_url, config):
+        from hermes_constants import hermes_home_key
+
+        route = tuple(str(value or "").strip() for value in (model, provider, base_url))
+        with self._lock:
+            saved, self._startup_model_preload = self._startup_model_preload, None
+            catalog, self._startup_catalog_snapshot = self._startup_catalog_snapshot, None
+        if saved is None:
+            return None
+        if catalog is not None and not catalog.environment_current():
+            return None
+        home, prior_config, started, preload = saved
+        # A metadata-only client may sit idle. Expire the speculative snapshot,
+        # and never borrow another profile's model inventory or changed config.
+        if (home == hermes_home_key() and config == prior_config
+                and time.monotonic() - started <= 5.0 and preload[0] == route):
+            return preload
+        return None
 
     # ---- public API ---------------------------------------------------------
 
@@ -259,7 +342,16 @@ class SessionManager:
         if original is None:
             return None
         new_id = str(uuid.uuid4())
-        agent = self._make_agent(session_id=new_id, cwd=cwd, model=original.model or None)
+        orig_base_url = _agent_str_attr(original.agent, "base_url")
+        orig_provider = _resolve_persisted_provider(
+            original.agent, base_url=orig_base_url, model=original.model or ""
+        )
+        orig_api_mode = _agent_str_attr(original.agent, "api_mode") or None
+        fork_base_url = None if orig_provider.lower().startswith("custom:") else (orig_base_url or None)
+        agent = self._make_agent(
+            session_id=new_id, cwd=cwd, model=original.model or None,
+            requested_provider=orig_provider or None, base_url=fork_base_url, api_mode=orig_api_mode,
+        )
         model = getattr(agent, "model", original.model) or original.model
         state = self._install_state(new_id, agent, cwd, model, copy.deepcopy(original.history))
         logger.info("Forked ACP session %s -> %s", session_id, new_id)
@@ -430,16 +522,21 @@ class SessionManager:
 
         # Ensure model is a plain string (not a MagicMock or other proxy).
         model_str = str(state.model) if state.model else None
+        base_url = _agent_str_attr(state.agent, "base_url")
+        provider = _resolve_persisted_provider(state.agent, base_url=base_url, model=model_str or "")
         session_meta = {"cwd": state.cwd}
         for key in ("provider", "base_url", "api_mode"):
             # Prefer the route's named form (``custom:<name>``) for provider: the bare kind a
             # named custom provider leaves on agent.provider cannot be re-resolved on resume (#139908).
+            # Fall back to the healed route recorded at build time.
             if key == "provider":
-                value = getattr(state.agent, "provider_route", None) or getattr(state.agent, key, None)
+                value = getattr(state.agent, "provider_route", None) or provider or getattr(state.agent, key, None)
+            elif key == "base_url":
+                value = base_url or getattr(state.agent, key, None)
             else:
                 value = getattr(state.agent, key, None)
-            if isinstance(value, str) and value.strip():
-                session_meta[key] = value.strip()
+            if value:
+                session_meta[key] = value.strip() if isinstance(value, str) else value
 
         try:
             if persistence.sessions.get(state.session_id) is None:
@@ -559,6 +656,43 @@ class SessionManager:
 
         meta = dict(row.model_config)
         cwd, model = meta.get("cwd", "."), row.model or None
+        provider = str(meta.get("provider") or row.billing_provider or "").strip()
+        base_url = str(meta.get("base_url") or row.billing_base_url or "").strip()
+        billing_base_url = str(row.billing_base_url or "").strip()
+        api_mode = str(meta.get("api_mode") or "").strip() or None
+
+        try:
+            from hermes_cli.runtime_provider import (
+                canonical_custom_identity,
+                find_custom_provider_identity,
+                has_named_custom_provider,
+                is_foreign_provider_endpoint,
+                is_routable_provider,
+            )
+            if is_foreign_provider_endpoint(provider, base_url):
+                base_url = ""
+                api_mode = None
+            if provider and not is_routable_provider(provider):
+                healed = find_custom_provider_identity(base_url) if base_url else None
+                if not healed and billing_base_url and billing_base_url != base_url:
+                    healed = find_custom_provider_identity(billing_base_url)
+                if not healed:
+                    healed = canonical_custom_identity(base_url=base_url or None, model=model or None)
+                if not healed and billing_base_url and billing_base_url != base_url:
+                    healed = canonical_custom_identity(base_url=billing_base_url, model=model or None)
+                if healed:
+                    logger.info("Healed stale ACP session provider %r -> %r for session %s",
+                                provider, healed, session_id)
+                    provider = healed
+                    base_url = ""
+                    api_mode = None
+                else:
+                    provider = ""
+            elif provider.lower().startswith("custom:") and has_named_custom_provider(provider):
+                base_url = ""
+                api_mode = None
+        except Exception:
+            logger.debug("ACP session provider heal check failed for %s", session_id, exc_info=True)
 
         # repair_alternation: this list becomes the resumed agent's LIVE conversation; a durable
         # ``user;user`` violation in state.db would otherwise re-fire the pre-request repair every request.
@@ -571,9 +705,9 @@ class SessionManager:
 
         try:
             agent = self._make_agent(
-                session_id=session_id, cwd=cwd, model=model, api_mode=meta.get("api_mode") or None,
-                requested_provider=meta.get("provider") or row.billing_provider,
-                base_url=meta.get("base_url") or row.billing_base_url)
+                session_id=session_id, cwd=cwd, model=model, api_mode=api_mode,
+                requested_provider=provider or None,
+                base_url=base_url or None)
         except Exception:
             logger.warning("Failed to recreate agent for ACP session %s", session_id, exc_info=True)
             return None
@@ -641,6 +775,7 @@ class SessionManager:
             except Exception:
                 logger.debug("ACP session could not map its recorded base_url back to a "
                              "named custom provider", exc_info=True)
+        preload_provider: str | None = None
         try:
             runtime = resolve_runtime_provider(
                 requested=requested, target_model=(model or default_model) or None)
@@ -650,19 +785,36 @@ class SessionManager:
                 logger.warning("ACP session %s: recorded endpoint %s is not the resolved provider's "
                                "endpoint %s; using the resolved one", session_id, base_url, runtime["base_url"])
                 base_url, api_mode = None, None
+            resolved_requested = str(
+                runtime.get("requested_provider") or requested or config_provider or "").strip().lower()
+            effective_base_url = base_url or runtime.get("base_url")
             kwargs.update({
-                "provider": runtime.get("provider"), "api_mode": api_mode or runtime.get("api_mode"),
-                "base_url": base_url or runtime.get("base_url"), "api_key": runtime.get("api_key"),
+                "provider": runtime.get("provider"),
+                "requested_provider": runtime.get("requested_provider") or requested_provider or config_provider,
+                "api_mode": api_mode or runtime.get("api_mode"),
+                "base_url": effective_base_url, "api_key": runtime.get("api_key"),
                 "credential_pool": runtime.get("credential_pool"),
                 "command": runtime.get("command"), "args": list(runtime.get("args") or []),
             })
+            preload_provider = resolved_requested if resolved_requested.startswith("custom:") else kwargs.get("provider")
             # The resolved provider's request body (a custom entry's extra_body); an explicit base_url pointing
             # elsewhere is another endpoint, which must not inherit it.
-            if runtime.get("request_overrides") and (not base_url or base_url == runtime.get("base_url")):
+            if runtime.get("request_overrides") and (not effective_base_url or effective_base_url == runtime.get("base_url")):
                 kwargs["request_overrides"] = runtime["request_overrides"]
         except Exception as exc:
             resolve_error = exc
             logger.debug("ACP session falling back to default provider resolution", exc_info=True)
+
+        model_preload = None
+        if resolve_error is None and kwargs.get("provider"):
+            from acp_adapter.model_catalog import preload_model_state
+
+            effective_preload_provider = preload_provider or kwargs["provider"]
+            model_preload = self._take_startup_model_preload(
+                kwargs["model"], effective_preload_provider, kwargs.get("base_url"), config)
+            if model_preload is None:
+                model_preload = preload_model_state(
+                    kwargs["model"], effective_preload_provider, kwargs.get("base_url"))
 
         _register_task_cwd(session_id, cwd)
 
@@ -704,4 +856,5 @@ class SessionManager:
         route = str(requested or config_provider or "").strip()
         if route and kwargs.get("provider") == "custom":
             agent.provider_route = route
+        agent._acp_model_state_preload = model_preload
         return agent

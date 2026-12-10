@@ -1550,6 +1550,11 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
                 result = await list_method(cursor=cursor)
         if cache_meta_out is not None and not items:
             for key, snake, camel in (("ttl_ms", "ttl_ms", "ttlMs"), ("cache_scope", "cache_scope", "cacheScope")):
+                # SDK 2 supplies ttl_ms=0/private even when an older server sent
+                # neither field. Preserve omission rather than inventing a TTL.
+                explicit = getattr(result, "model_fields_set", None)
+                if isinstance(explicit, (set, frozenset)) and not {snake, camel}.intersection(explicit):
+                    continue
                 hint = mcp_field(result, snake, camel)
                 if hint is not None:
                     cache_meta_out[key] = hint

@@ -121,7 +121,7 @@ def _fetch_picker_live_models(
         lowered = {existing.lower() for existing in headers}
         _drop(lambda k: k in lowered)
         candidate_headers.update(headers)
-    if api_key and not caller_has_authorization:
+    if api_key and api_key != "no-key-required" and not caller_has_authorization:
         _drop(lambda k: k == "authorization")
         candidate_headers["Authorization"] = f"Bearer {api_key}"
     use_native = should_use_ollama_native_catalog(

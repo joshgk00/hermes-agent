@@ -76,6 +76,12 @@ class _OpenAIProxy:
     __slots__ = ()
 
     def __call__(self, *args, **kwargs):
+        if kwargs.get("api_key") == "no-key-required":
+            from openai import omit
+            headers = dict(kwargs.get("default_headers") or {})
+            if not any(k.lower() == "authorization" for k in headers):
+                headers["Authorization"] = omit
+            kwargs["default_headers"] = headers
         return _load_openai_cls()(*args, **kwargs)
 
     def __instancecheck__(self, obj):
@@ -4500,6 +4506,9 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
             inferred = ""
         headers = _endpoint_default_headers(sync_base_url, inferred, is_vision=is_vision, xai=True)
     headers = {**(headers or {}), **configured_default_headers(sync_client)}
+    if async_kwargs.get("api_key") == "no-key-required" and not any(k.lower() == "authorization" for k in headers):
+        from openai import omit
+        headers["Authorization"] = omit
     if headers:
         async_kwargs["default_headers"] = headers
     _apply_required_codex_headers(async_kwargs, access_token=sync_client.api_key, base_url=sync_base_url)

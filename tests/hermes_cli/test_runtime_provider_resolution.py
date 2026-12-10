@@ -8,6 +8,12 @@ import pytest
 from hermes_cli import runtime_provider as rp
 
 
+def _patch_runtime_config(monkeypatch, loader):
+    """Keep mutable and borrowed readers on the same synthetic profile."""
+    monkeypatch.setattr(rp, "load_config", loader)
+    monkeypatch.setattr(rp, "load_config_readonly", loader)
+
+
 def test_configured_api_key_provider_without_key_fails_closed(monkeypatch):
     """A saved provider must not resolve as another authenticated provider."""
     monkeypatch.setattr(
@@ -867,7 +873,7 @@ def test_codex_app_server_opt_in_routes_only_named_custom_providers(monkeypatch)
         "model": {"provider": "custom:my-gateway", "default": "gpt-5.4", "openai_runtime": "codex_app_server"},
         "providers": {"my-gateway": {"api": "https://gateway.example.com/v1", "api_key": "test-key", "default_model": "gpt-5.4"}},
     }
-    monkeypatch.setattr(rp, "load_config", lambda: config)
+    _patch_runtime_config(monkeypatch, lambda: config)
 
     resolved = rp.resolve_runtime_provider(requested="custom:my-gateway")
     assert (resolved["provider"], resolved["requested_provider"], resolved["api_mode"]) == (
@@ -885,10 +891,7 @@ def test_codex_app_server_opt_in_routes_only_named_custom_providers(monkeypatch)
 def test_named_custom_provider_uses_saved_credentials(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setattr(
-        rp,
-        "load_config",
-        lambda: {
+    _patch_runtime_config(monkeypatch, lambda: {
             "custom_providers": [
                 {
                     "name": "Local",
@@ -898,8 +901,7 @@ def test_named_custom_provider_uses_saved_credentials(monkeypatch):
                     "capabilities": {"openai_native_compaction": True},
                 }
             ]
-        },
-    )
+        })
     monkeypatch.setattr(
         rp,
         "resolve_provider",
@@ -922,10 +924,7 @@ def test_named_custom_provider_uses_saved_credentials(monkeypatch):
 
 
 def test_named_custom_provider_filters_capabilities_at_lookup_boundary(monkeypatch):
-    monkeypatch.setattr(
-        rp,
-        "load_config",
-        lambda: {
+    _patch_runtime_config(monkeypatch, lambda: {
             "providers": {
                 "local": {
                     "name": "Local",
@@ -937,8 +936,7 @@ def test_named_custom_provider_filters_capabilities_at_lookup_boundary(monkeypat
                     },
                 }
             }
-        },
-    )
+        })
     monkeypatch.setattr(
         rp,
         "resolve_provider",
@@ -962,10 +960,7 @@ def test_bare_custom_resolves_providers_dict_entry_named_custom(monkeypatch):
     """
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setattr(
-        rp,
-        "load_config",
-        lambda: {
+    _patch_runtime_config(monkeypatch, lambda: {
             "providers": {
                 "custom": {
                     "api": "https://cliproxy.example.com/v1",
@@ -974,8 +969,7 @@ def test_bare_custom_resolves_providers_dict_entry_named_custom(monkeypatch):
                     "name": "CLIProxy",
                 }
             }
-        },
-    )
+        })
     # Reaching resolve_provider for bare custom with a matching entry means the
     # named-custom path was bypassed — that is the bug we are fixing.
     monkeypatch.setattr(
@@ -1006,18 +1000,14 @@ def test_bare_custom_without_credentials_for_remote_endpoint_fails_fast(monkeypa
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("CUSTOM_BASE_URL", raising=False)
     monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
-    monkeypatch.setattr(
-        rp,
-        "load_config",
-        lambda: {
+    _patch_runtime_config(monkeypatch, lambda: {
             "providers": {
                 "volcano": {
                     "api": "https://ark.example.com/v1",
                     "key_env": "ARK_API_KEY",
                 }
             }
-        },
-    )
+        })
     monkeypatch.setattr(rp, "_get_model_config", lambda: {"provider": "volcano"})
 
     with pytest.raises(rp.AuthError, match="provider 'custom'.*credentials.*real name") as error:
@@ -1045,7 +1035,7 @@ def test_local_alias_without_any_endpoint_never_reaches_openrouter(monkeypatch, 
     for name in ("OPENAI_API_KEY", "CUSTOM_BASE_URL", "OPENROUTER_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-cloud-key")
-    monkeypatch.setattr(rp, "load_config", lambda: {"model": {"provider": alias}})
+    _patch_runtime_config(monkeypatch, lambda: {"model": {"provider": alias}})
     monkeypatch.setattr(rp, "load_pool", lambda _provider: SimpleNamespace(has_credentials=lambda: False))
 
     with pytest.raises(rp.AuthError, match=rf"provider '{alias}' has no endpoint.*providers\.{alias}\.base_url") as error:
@@ -1072,7 +1062,7 @@ def test_local_alias_with_an_endpoint_anywhere_still_resolves_to_it(monkeypatch,
         "model": {"model": {"provider": "ollama", "base_url": url}},
         "explicit": {"model": {"provider": "ollama"}},
     }[configured]
-    monkeypatch.setattr(rp, "load_config", lambda: config)
+    _patch_runtime_config(monkeypatch, lambda: config)
     monkeypatch.setattr(rp, "load_pool", lambda _provider: SimpleNamespace(has_credentials=lambda: False))
 
     resolved = rp.resolve_runtime_provider(requested="ollama", explicit_base_url=url if configured == "explicit" else None)
@@ -1082,17 +1072,13 @@ def test_local_alias_with_an_endpoint_anywhere_still_resolves_to_it(monkeypatch,
 
 def test_bare_custom_without_credentials_keeps_loopback_noauth(monkeypatch):
     """Control: a configured no-auth local endpoint still resolves with the placeholder key."""
-    monkeypatch.setattr(
-        rp,
-        "load_config",
-        lambda: {
+    _patch_runtime_config(monkeypatch, lambda: {
             "providers": {
                 "custom": {
                     "api": "http://localhost:11434/v1",
                 }
             }
-        },
-    )
+        })
 
     resolved = rp.resolve_runtime_provider(requested="custom")
 
@@ -1106,10 +1092,7 @@ def test_named_custom_provider_same_url_uses_matching_key_env_and_api_mode(monke
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setenv("GPT_KEY", "gpt-secret")
     monkeypatch.setenv("CLAUDE_KEY", "claude-secret")
-    monkeypatch.setattr(
-        rp,
-        "load_config",
-        lambda: {
+    _patch_runtime_config(monkeypatch, lambda: {
             "custom_providers": [
                 {
                     "name": "gpt",
@@ -1126,8 +1109,7 @@ def test_named_custom_provider_same_url_uses_matching_key_env_and_api_mode(monke
                     "model": "claude-opus-4-8",
                 },
             ],
-        },
-    )
+        })
     monkeypatch.setattr(
         rp,
         "resolve_provider",
@@ -1151,18 +1133,14 @@ def test_named_custom_provider_same_url_uses_matching_key_env_and_api_mode(monke
 def test_named_custom_provider_falls_back_to_openai_api_key(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "env-openai-key")
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setattr(
-        rp,
-        "load_config",
-        lambda: {
+    _patch_runtime_config(monkeypatch, lambda: {
             "custom_providers": [
                 {
                     "name": "Local LLM",
                     "base_url": "http://localhost:1234/v1",
                 }
             ]
-        },
-    )
+        })
     monkeypatch.setattr(
         rp,
         "resolve_provider",
@@ -1192,10 +1170,7 @@ def test_named_custom_provider_wins_over_builtin_alias(monkeypatch):
     ``provider: kimi``, the built-in alias rewriting (``kimi`` → ``kimi-coding``)
     would otherwise hijack the request and send it to the wrong endpoint.
     """
-    monkeypatch.setattr(
-        rp,
-        "load_config",
-        lambda: {
+    _patch_runtime_config(monkeypatch, lambda: {
             "custom_providers": [
                 {
                     "name": "kimi",
@@ -1203,8 +1178,7 @@ def test_named_custom_provider_wins_over_builtin_alias(monkeypatch):
                     "api_key": "my-kimi-key",
                 }
             ]
-        },
-    )
+        })
 
     entry = rp._get_named_custom_provider("kimi")
 
@@ -1430,7 +1404,7 @@ def test_auto_detected_nous_auth_failure_falls_through_to_openrouter(monkeypatch
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
-    monkeypatch.setattr(rp, "load_config", dict)
+    _patch_runtime_config(monkeypatch, dict)
 
     # resolve_provider returns "nous" (stale active_provider in auth.json)
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "nous")
@@ -1950,7 +1924,7 @@ def _patch_bedrock(monkeypatch, config_default=""):
 
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "bedrock")
     monkeypatch.setattr(rp, "_get_model_config", lambda: {"default": config_default})
-    monkeypatch.setattr(rp, "load_config", lambda: {"bedrock": {}})
+    _patch_runtime_config(monkeypatch, lambda: {"bedrock": {}})
     monkeypatch.setattr(ba, "has_aws_credentials", lambda *_a, **_kw: True)
     monkeypatch.setattr(ba, "resolve_aws_auth_env_var", lambda: "AWS_PROFILE")
     monkeypatch.setattr(ba, "resolve_bedrock_region", lambda: "eu-north-1")
@@ -2216,7 +2190,7 @@ def test_bare_custom_resolves_model_key_env_for_configured_base_url(monkeypatch)
     bare-custom shape) must send the named variable's value, not the ``no-key-required`` placeholder.
     A CUSTOM_BASE_URL pointing elsewhere is a different endpoint: the declared key stays home."""
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "custom")
-    monkeypatch.setattr(rp, "load_config", lambda: {"custom_providers": []})
+    _patch_runtime_config(monkeypatch, lambda: {"custom_providers": []})
     monkeypatch.setattr(rp, "_get_model_config", lambda: {
         "provider": "custom", "base_url": "https://api.example.test/v1", "key_env": "MY_LLM_API_KEY",
         "default": "glm-5.2", "api_mode": "chat_completions"})
@@ -2243,7 +2217,7 @@ def test_configured_key_env_resolving_empty_is_logged(monkeypatch, caplog):
     """#67453: a declared ``key_env`` whose variable is unset used to be laundered silently into
     ``no-key-required`` and surface only as the provider's 403; a keyless block stays silent."""
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "custom")
-    monkeypatch.setattr(rp, "load_config", lambda: {"custom_providers": [
+    _patch_runtime_config(monkeypatch, lambda: {"custom_providers": [
         {"name": "scw", "base_url": "https://api.example.test/v1", "key_env": "UNSET_LLM_KEY", "model": "m"},
         {"name": "local", "base_url": "http://127.0.0.1:8080/v1", "model": "m"}]})
     monkeypatch.delenv("UNSET_LLM_KEY", raising=False)

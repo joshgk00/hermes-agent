@@ -27,6 +27,7 @@ from agent.safe_worker_policy import worker_config_snapshot
 from hermes_cli import config as _config
 from hermes_cli import managed_scope
 from hermes_cli.config_backend import read_config_doc, user_config_ignored
+from hermes_cli.config_copy import PreparedConfigCopy, copy_cached_config_data, copy_config_data
 from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read
 from hermes_cli.config_read_errors import _warn_config_parse_failure
 from hermes_constants import get_default_hermes_root, get_hermes_home
@@ -95,14 +96,14 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
                     if loaded is not None and not isinstance(loaded, dict):
                         raise TypeError("config.yaml root is not a mapping")
                     _EFFECTIVE_CACHE[path_key] = (*cached[:n + 2], True)
-                return copy.deepcopy(cached[n])
+                return copy_cached_config_data(cached[n], cached)
 
         raw: dict[str, Any] = {}
         recovered = False
         root_is_mapping: Optional[bool] = True if user_sig is None else None
         raw_hit = _config._raw_config_cache_hit(path_key, user_sig) if user_sig is not None else None
         if raw_hit is not None:
-            raw = copy.deepcopy(raw_hit)  # one parse per process, shared with read_raw_config()
+            raw = copy_config_data(raw_hit)  # one parse per process, shared with read_raw_config()
             _LAST_GOOD_USER_RAW.setdefault(path_key, copy.deepcopy(raw))
         elif user_sig is not None:
             try:
@@ -116,7 +117,7 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
                 if fail_closed and not root_is_mapping:
                     raise TypeError("config.yaml root is not a mapping")
                 raw = loaded if isinstance(loaded, dict) else {}
-                _config._raw_config_cache_store(path_key, user_sig, copy.deepcopy(raw))
+                _config._raw_config_cache_store(path_key, user_sig, copy_config_data(raw))
                 _LAST_GOOD_USER_RAW[path_key] = copy.deepcopy(raw)
                 # Same copy load_config keeps: a fresh process recovers from it (see _recover_user_raw).
                 # Only for the ACTIVE home — a read of another profile's file (doctor, TUI cwd lookup)
@@ -140,8 +141,9 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
         # A recovered result is never cached under the corrupt file's signature: a later
         # ``fail_closed`` caller must still see the parse error, not a cache hit.
         if cache_sig is not None and not recovered:
+            cached_copy = copy_config_data(effective)
             _EFFECTIVE_CACHE[path_key] = (
-                *cache_sig, copy.deepcopy(effective), env_snapshot, root_is_mapping,
+                *cache_sig, cached_copy, env_snapshot, root_is_mapping, PreparedConfigCopy(cached_copy),
             )
         else:
             _EFFECTIVE_CACHE.pop(path_key, None)

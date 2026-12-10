@@ -1440,7 +1440,16 @@ def _portable_mcp_servers(safe_servers: dict[str, dict], rejected: frozenset[str
     try:
         from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy CLI import avoids circular startup import
         from hermes_cli.mcp_config import apply_portable_server_overrides  # health: allow PLC0415 -- lazy CLI import avoids circular startup import
-        from hermes_cli.plugins import discover_plugins, get_plugin_manager
+        from hermes_cli.plugins import discover_plugins, get_plugin_manager, has_enabled_agent_plugin_mcp
+        try:
+            # Native MCP servers need not join unrelated plugin imports; the manifest-only
+            # probe shares discovery's precedence and gates.
+            manager = get_plugin_manager()
+            probe_clear = not manager.get_portable_mcp_servers() and not has_enabled_agent_plugin_mcp(load_config() or {})
+        except Exception:
+            probe_clear = False  # can't tell: fall back to full discovery
+        if probe_clear:
+            return
         discover_plugins()
         portable = _render_portable_mcp_servers(get_plugin_manager().get_portable_mcp_servers())
         user_cfg = load_config() if portable else {}

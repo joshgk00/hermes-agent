@@ -1522,11 +1522,12 @@ def check_all_command_guards(command: str, env_type: str,
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
     ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
-    return _command_guards(command, env_type, approval_callback, has_host_access, use_prepared=True)
+    return _command_guards(command, env_type, approval_callback, has_host_access, use_prepared=True,
+                           preauthorized_decision=preauthorized_decision)
 
 
 def _command_guards(command: str, env_type: str, approval_callback, has_host_access: bool, *,
-                    use_prepared: bool) -> dict:
+                    use_prepared: bool, preauthorized_decision: Optional[Mapping] = None) -> dict:
     if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
         return floor
 

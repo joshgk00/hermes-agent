@@ -43,6 +43,15 @@ message; actual partial assistant text remains visible. Terminal outcomes come
 from the gateway's structured execution result, not from assistant prose or a
 session-wide cancellation flag.
 
+### Catalog preload
+
+For source installations on POSIX, `hermes-acp --catalog-process` prepares the first model
+picker in a short-lived process through the same canonical launcher and PM checks. Pure SDK
+imports overlap credential hydration; the completed environment crosses private stdin only
+after hydration. The worker creates no agent or session. Bound secret scopes and routed
+profiles retain the normal thread path; changed config, route mismatch, worker failure, or
+invalid output rebuild the complete picker normally. The ACP entry point owns worker cleanup.
+
 ## Major components
 
 ### `HermesACPAgent`
@@ -126,6 +135,9 @@ Examples:
 - large results -> truncated text blocks for UI safety
 
 ## Session lifecycle
+
+Cancellation during host MCP startup propagates to the client. A cancelled connection must not
+publish host tools or a successful session response.
 
 ```text
 new_session(cwd)

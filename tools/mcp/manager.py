@@ -228,6 +228,34 @@ def _resolve_server_lazy(name: str, config: dict) -> bool:
     return _parse_boolish(config.get("lazy", False), default=False)
 
 
+# Only cache-primed eager connections own events; keys include the owning profile.
+_cached_connect_events: dict[object, threading.Event] = {}
+
+
+def _release_cached_waiters(name: str) -> None:
+    with _store.lock:
+        event = _cached_connect_events.pop(_server_key(name), None)
+    if event is not None:
+        event.set()
+
+
+def _finish_cached_registration(server_name: str) -> None:
+    """Replace a cached manifest with the live result, including removed tools."""
+    key = _resolve_server_key(server_name)
+    with _store.lock:
+        server = _store.servers.get(key)
+        _store.lazy_configs.pop(key, None)
+        stale_fingerprint = _store.lazy_fingerprints.pop(key, None)
+        cached_names = _store.lazy_tool_names.pop(key, None) or []
+        live_names = set(getattr(server, "_registered_tool_names", []) or [])
+    phantom_names = [n for n in cached_names if n not in live_names]
+    if phantom_names:
+        for tool_name in phantom_names:
+            _registration._deregister_mcp_tool_all_scopes(key, tool_name)
+        logger.info("MCP server '%s': deregistered %d phantom cached tool(s) not served live (stale schema-cache "
+                    "fingerprint %s): %s", server_name, len(phantom_names), stale_fingerprint, ", ".join(phantom_names))
+
+
 def _note_connect_failure(name: str, exc: BaseException) -> str:
     """Record a failed connect (under ``_lock``): error text for status, cooldown stamp."""
     message = _errors._format_connect_error(exc)
@@ -236,6 +264,7 @@ def _note_connect_failure(name: str, exc: BaseException) -> str:
         _store.connecting.discard(key)
         _store.connect_errors[key] = message
         _record_connect_failure(name)
+    _release_cached_waiters(name)
     return message
 
 
@@ -260,6 +289,8 @@ def _note_connect_success(name: str) -> None:
         _store.connecting.discard(key)
         _store.connect_errors.pop(key, None)
         _clear_connect_failure(name)
+    _finish_cached_registration(name)
+    _release_cached_waiters(name)
 
 
 def _adopt_server(name: str, server: _conn.MCPServerTask) -> None:
@@ -277,6 +308,17 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
 
     See #50394.
     """
+    with _store.lock:
+        key = _resolve_server_key(server_name)
+        event = _cached_connect_events.get(key)
+        config = _store.lazy_configs.get(key) or {}
+    if event is not None:
+        # A call arriving during eager reconnect must wait for that attempt rather
+        # than fail spuriously or start a second child. The network wait stays bounded.
+        event.wait(timeout=float(config.get("connect_timeout", _models._DEFAULT_CONNECT_TIMEOUT)) + 30.0)
+        with _store.lock:
+            server = _store.servers.get(key)
+        return server is not None and server.session is not None
     with _store.lock:
         key = _resolve_server_key(server_name)
         server = _store.servers.get(key)
@@ -300,17 +342,7 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
         return False
     _note_connect_success(server_name)
     with _store.lock:
-        _store.lazy_configs.pop(key, None)
-        stale_fingerprint = _store.lazy_fingerprints.pop(key, None)
-        cached_names = _store.lazy_tool_names.pop(key, None) or []
         server = _store.servers.get(key)
-        live_names = set(getattr(server, "_registered_tool_names", []) or [])
-    phantom_names = [n for n in cached_names if n not in live_names]
-    if phantom_names:
-        for tool_name in phantom_names:
-            _registration._deregister_mcp_tool_all_scopes(key, tool_name)
-        logger.info("MCP server '%s': deregistered %d phantom cached tool(s) not served live (stale schema-cache "
-                    "fingerprint %s): %s", server_name, len(phantom_names), stale_fingerprint, ", ".join(phantom_names))
     return server is not None and server.session is not None
 
 
@@ -405,10 +437,12 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
     return new_servers
 
 
-def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, dict], int, int]:
-    """Register ``lazy: true`` servers from a valid schema-cache entry without connecting
-    (missing/stale entry or failed registration -> eager). Returns (eager servers, lazy tool
-    count, lazy server count)."""
+def _register_lazy_from_cache(new_servers: dict[str, dict], *, prime_eager: bool = False) -> tuple[dict[str, dict], int, int]:
+    """Prime valid cached schemas. ACP may prime implicit eager servers too, but
+    those remain connect candidates; missing/stale/empty entries stay fully eager.
+    Returns (eager servers, lazy tool count, lazy server count)."""
+    # A missing or stale cache entry falls back to the normal eager connect below (which write-through
+    # refreshes the cache for next time). See #56832.
     eager_servers: dict[str, dict] = dict(new_servers)
     lazy_registered = 0
     lazy_server_count = 0
@@ -417,23 +451,39 @@ def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, d
     except Exception:  # pragma: no cover - cache module missing
         return eager_servers, 0, 0
     for name, cfg in new_servers.items():
-        if not _resolve_server_lazy(name, cfg):
+        lazy = _resolve_server_lazy(name, cfg)
+        # Explicit lazy:false retains eager readiness; cache-first is ACP-only.
+        if not lazy and (not prime_eager or "lazy" in cfg):
             continue
         entry = get_cached_entry(name, config_fingerprint(cfg))
         if not entry:
             continue
-        with _store.lock:
-            _store.connecting.discard(_server_key(name))
+        if lazy:
+            with _store.lock:
+                _store.connecting.discard(_server_key(name))
+        else:
+            with _store.lock:
+                _cached_connect_events[_server_key(name)] = threading.Event()
         try:
             names = _registration._register_from_cache_sync(name, cfg, entry)
         except Exception as exc:
             logger.warning("Failed lazy MCP registration for '%s': %s", name, exc)
+            _release_cached_waiters(name)
             with _store.lock:
                 _store.connecting.add(_server_key(name))
             continue
-        eager_servers.pop(name, None)
-        lazy_registered += len(names)
-        lazy_server_count += 1
+        if not names:
+            _release_cached_waiters(name)
+            with _store.lock:
+                _store.connecting.add(_server_key(name))
+            continue
+        if lazy:
+            eager_servers.pop(name, None)
+            lazy_registered += len(names)
+            lazy_server_count += 1
+        else:
+            with _store.lock:
+                _store.connecting.add(_server_key(name))
     return eager_servers, lazy_registered, lazy_server_count
 
 
@@ -542,9 +592,13 @@ def _log_summary(prefix: str, names, **lazy) -> None:
         logger.info(summary)
 
 
-def register_mcp_servers(servers: dict[str, dict]) -> list[str]:
+def register_mcp_servers(servers: dict[str, dict], *, on_schemas_ready=None) -> list[str]:
     """Connect ``{name: config}`` servers and register their tools; idempotent for connected
-    names, ``enabled: false`` skipped without disconnecting. Returns every MCP tool name."""
+    names, ``enabled: false`` skipped without disconnecting. Returns every MCP tool name.
+
+    ``on_schemas_ready``: when set (ACP startup), prime eager servers from the schema
+    cache and invoke the callback once every candidate is cache-primed instead of
+    waiting for process spawns."""
     from agent.safe_worker_policy import safe_worker_enabled
     if safe_worker_enabled():
         return []
@@ -553,12 +607,14 @@ def register_mcp_servers(servers: dict[str, dict]) -> list[str]:
         return []
     servers = _config._filter_suspicious_mcp_servers(servers)
     try:
-        return _register_mcp_servers(servers)
+        if on_schemas_ready is None:
+            return _register_mcp_servers(servers)
+        return _register_mcp_servers(servers, on_schemas_ready=on_schemas_ready)
     finally:
         _lifecycle._reregister_orphaned_adopters()
 
 
-def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
+def _register_mcp_servers(servers: dict[str, dict], *, on_schemas_ready=None) -> list[str]:
     scoped_healed = _registration.register_connected_into_current_scope(servers)
     if not servers:
         logger.debug("No explicit MCP servers provided")
@@ -568,14 +624,24 @@ def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
         logger.info("MCP: registered %d already-connected server(s) into this profile scope", scoped_healed)
     if not new_servers:
         return _registration._existing_tool_names()
-    new_servers, lazy_registered, lazy_server_count = _register_lazy_from_cache(new_servers)
+    new_servers, lazy_registered, lazy_server_count = _register_lazy_from_cache(
+        new_servers, prime_eager=on_schemas_ready is not None)
+    if on_schemas_ready is not None:
+        with _store.lock:
+            all_cached = all(_server_key(name) in _cached_connect_events for name in new_servers)
+        if all_cached:
+            on_schemas_ready()
     if not new_servers:
         if lazy_registered:
             logger.info("MCP: registered %d lazy tool(s) from schema cache (no processes spawned)",
                         lazy_registered)
         return _registration._existing_tool_names()
     _loop._ensure_mcp_loop()
-    _run_discovery_pass(new_servers)
+    try:
+        _run_discovery_pass(new_servers)
+    finally:
+        for name in new_servers:
+            _release_cached_waiters(name)
     _log_summary("MCP: registered", new_servers, lazy_tools=lazy_registered, lazy_servers=lazy_server_count)
     return _registration._existing_tool_names()
 
@@ -600,7 +666,7 @@ def _acquire_discovery_lock_with_retry():
     return cookie
 
 
-def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[str]:
+def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None, *, on_schemas_ready=None) -> list[str]:
     """Entry point: load config, connect servers, register tools. [] without the ``mcp``
     package; idempotent (only servers missing from a previous call are retried).
 
@@ -637,7 +703,8 @@ def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[st
                                 if keys[name] not in _store.servers and keys[name] not in _store.connecting
                                 and mcp_server_enabled(cfg)]
             prior_lazy = set(_store.lazy_configs)
-        tool_names = register_mcp_servers(servers)
+        tool_names = (register_mcp_servers(servers) if on_schemas_ready is None else
+                      register_mcp_servers(servers, on_schemas_ready=on_schemas_ready))
         if new_server_names:
             with _store.lock:
                 lazy_now = [n for n in new_server_names if keys[n] in _store.lazy_configs]

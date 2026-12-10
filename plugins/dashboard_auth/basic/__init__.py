@@ -114,9 +114,13 @@ def _verify_password(password: str, encoded: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
-# Verified against when the username is unknown so "no such user" and "wrong
-# password" take comparable time.
-_DUMMY_HASH = hash_password("dummy-password-for-constant-time-verify")
+# This public dummy verifier is never a credential. Precomputing it avoids a
+# scrypt call during plugin import; unknown-user login still performs the same
+# verification work as a wrong password for a known user.
+_DUMMY_HASH = (
+    "scrypt$16384$8$1$aGVybWVzLWR1bW15LXNhbHQ=$"
+    "T3cYao97Pdj2X12n+CisdHuGt+SI2TnoDzKnrp0/Q8Y="
+)
 
 
 # ---- Token signing (stateless HMAC-signed blobs) ----

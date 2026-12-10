@@ -240,3 +240,18 @@ operations are HOME-anchored (`_get_profiles_root()` returns
 `hermes -p coder profile list` sees all agents regardless of which one is active — intentional.
 Agent-safe coding rules are in the root `AGENTS.md`; multiplex secret-scope rules in
 `gateway/AGENTS.md`.
+
+
+## Defensive configuration copies
+
+Mutable config readers still return independent copies; read-only readers retain their existing
+shared-snapshot contract. `hermes_cli/config_copy.py` prepares a per-snapshot graph of exact builtin
+dicts and lists, then uses builtin shallow copies and reconnects their mutable references. This
+preserves shared aliases and cycles while avoiding repeated generic traversal of scalar leaves.
+Custom objects, container subclasses, non-scalar dictionary keys, and oversized graphs use the
+normal copy path, including custom `__deepcopy__` hooks.
+
+Prepared-copy metadata stays outside the configuration mapping in the existing cache entry.
+It is used only for that exact validated snapshot; file signatures, managed overlays, environment
+reference checks, and profile keys still determine freshness. Preparation is lazy and synchronized,
+and each clone allocates its own containers. There is no new disk cache or generated code.

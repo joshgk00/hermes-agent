@@ -315,7 +315,7 @@ def _ollama_probe_headers(req: _Request) -> dict[str, str]:
     out = dict(configured)
     _drop_authorization(out)
     out.update(req.headers)
-    if req.api_key and not any(key.lower() == "authorization" for key in req.headers):
+    if req.api_key and req.api_key != "no-key-required" and not any(key.lower() == "authorization" for key in req.headers):
         _drop_authorization(out)
         out["Authorization"] = f"Bearer {req.api_key}"
     return out

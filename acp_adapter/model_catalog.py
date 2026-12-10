@@ -16,6 +16,35 @@ logger = logging.getLogger("acp_adapter.server")
 ACP_MAX_MODELS_PER_PROVIDER = 200
 
 
+def preload_model_state(model: str, provider: str, base_url: str, *, prepared=None):
+    """Build the complete picker alongside agent setup under the owning profile's scope."""
+    from concurrent.futures import CancelledError, Future
+    from agent.memory_provider import spawn_context_thread
+
+    route = tuple(str(value or "").strip() for value in (model, provider, base_url))
+    result = Future()
+
+    def build():
+        try:
+            if prepared is not None:
+                try:
+                    payload = prepared.result(timeout=12)
+                    if tuple(payload['route']) != route or 'models' not in payload:
+                        raise ValueError('prepared catalog route mismatch')
+                    state = SessionModelState.model_validate(payload['models']) if payload['models'] is not None else None
+                    result.set_result(state)
+                    return
+                except (CancelledError, TimeoutError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                    logger.debug('ACP prepared picker unavailable (%s); rebuilding normally', type(exc).__name__)
+            result.set_result(build_model_state(*route))
+        except BaseException as exc:
+            logger.debug("ACP model picker preload failed", exc_info=True)
+            result.set_exception(exc)
+
+    spawn_context_thread(build, name="acp-model-picker-preload").start()
+    return route, result
+
+
 def _named_custom_provider_catalogs() -> list[tuple[str, str, list[tuple[str, str]]]]:
     """``(slug, label, [(model_id, description), ...])`` for named endpoints (v12 ``providers:``
     and legacy ``custom_providers:``), which canonical provider enumeration never lists.
@@ -163,6 +192,10 @@ def fallback_model_state(model: str, provider: str) -> SessionModelState | None:
     choice = encode_model_choice("openai-codex" if codex else provider, model)
     available = [] if codex and codex_model_requires_account_discovery(model) else [ModelInfo(model_id=choice, name=model)]
     return SessionModelState(available_models=available, current_model_id=choice)
+def _model_display_name(model: str, provider: str, provider_name: str) -> str:
+    """Keep the distinguishing model visible when a mobile picker truncates the row."""
+    label = "ChatGPT/Codex" if provider == "openai-codex" else provider_name
+    return f"{model} · {label}"
 
 
 @dataclass
@@ -230,7 +263,7 @@ class _ModelCatalog:
                     self.semantic(encoded_provider) == self.semantic(self.current_choice_provider)
                 )
                 self.add(
-                    encoded_provider, rendered_model, f"{provider_name} · {rendered_model}",
+                    encoded_provider, rendered_model, _model_display_name(rendered_model, encoded_provider, provider_name),
                     f"Provider: {provider_name}" + (" • current" if is_current else ""),
                 )
 
@@ -245,7 +278,8 @@ class _ModelCatalog:
             for named_model, named_desc in named_catalog:
                 is_current = named_slug.lower() == current_choice_provider and named_model == self.current_model
                 parts = [f"Provider: {named_label}", str(named_desc or "").strip(), "current" if is_current else ""]
-                self.add(named_slug, named_model, named_model, " • ".join(part for part in parts if part))
+                self.add(named_slug, named_model, _model_display_name(named_model, named_slug, named_label),
+                         " • ".join(part for part in parts if part))
 
 
 def build_model_state(model: str, provider: str, base_url: str) -> SessionModelState | None:
@@ -316,7 +350,7 @@ def build_model_state(model: str, provider: str, base_url: str) -> SessionModelS
     if current_model_id and not requires_discovery and current_model_id not in {item.model_id for item in available_models}:
         provider_name = provider_label(normalized_provider)
         available_models.insert(0, ModelInfo(
-            model_id=current_model_id, name=f"{provider_name} · {model}",
+            model_id=current_model_id, name=_model_display_name(model, cat.current_choice_provider, provider_name),
             description=f"Provider: {provider_name} • current",
         ))
 

@@ -1,8 +1,9 @@
 """1Password (`op` CLI) secret source.
 
 Users map env-var names to ``op://vault/item/field`` references in
-``secrets.onepassword.env``; each is resolved with one ``op read -- <ref>``
-call using whatever auth the user's ``op`` already has (``OP_SERVICE_ACCOUNT_TOKEN``
+``secrets.onepassword.env``; larger maps use one ``op run`` call, retaining
+``op inject`` and ``op read -- <ref>`` for compatibility and unresolved entries.
+Both use whatever auth the user's ``op`` already has (``OP_SERVICE_ACCOUNT_TOKEN``
 headless, ``OP_SESSION_*`` interactive) — Hermes never authenticates on the
 user's behalf, and failures never block startup. Complete pulls are cached
 in-process and under ``<hermes_home>/op_cache.json`` (values only; auth
@@ -16,6 +17,7 @@ import os
 import shutil
 import subprocess  # tests monkeypatch ``op.subprocess.run``; production goes through run_cli
 import time
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -193,15 +195,20 @@ def fetch_onepassword_secrets(
                            "secrets.onepassword.binary_path to its absolute location.")
 
     secrets: dict[str, str] = {}
-    read_errors = 0
-    for name in sorted(valid):
-        try:
-            secrets[name] = _run_op_read(op, valid[name], account=account, token_value=token_value)
-        except RuntimeError as exc:
-            warnings.append(str(exc))
-            read_errors += 1
+    if len(valid) >= 4:
+        from agent.secret_sources.onepassword_batch import fetch_batch
 
-    if use_cache and not read_errors and secrets:
+        secrets = fetch_batch(op, valid, environ=_op_child_env(token_value),
+                              account=account, timeout=_OP_RUN_TIMEOUT) or {}
+    from agent.secret_sources.onepassword_batch import read_references
+
+    remaining = {name: reference for name, reference in valid.items() if name not in secrets}
+    resolved, read_warnings = read_references(
+        partial(_run_op_read, op, account=account, token_value=token_value), remaining)
+    secrets.update(resolved)
+    warnings.extend(read_warnings)
+
+    if use_cache and not read_warnings and secrets:
         _STORE.store(cache_key, CachedFetch(secrets=dict(secrets), fetched_at=time.time()),
                      cache_ttl_seconds, home_path)
 

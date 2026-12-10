@@ -98,7 +98,7 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     root_args = {"project_root": repo} if route != "worker" else {}
     acquisitions = []
 
-    def ready_runtime(*, bootstrap, cache):
+    def ready_runtime(*, bootstrap, cache, _defer_validation=False):
         assert bootstrap is False, "currency probe attempted to bootstrap PM"
         acquisitions.append(bootstrap)
         return isolated_python

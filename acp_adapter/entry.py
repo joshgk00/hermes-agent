@@ -99,6 +99,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Run interactive Hermes provider/model setup for ACP terminal auth")
     parser.add_argument("--setup-browser", action="store_true",
                         help="Prepare PM's pinned Chromium for browser_exec.")
+    parser.add_argument("--catalog-process", action="store_true",
+                        help="Prepare the model picker in a short-lived process (source installs on POSIX).")
     parser.add_argument("--yes", "-y", action="store_true", dest="assume_yes",
                         help="Accept setup prompts.")
     return parser.parse_args(argv)
@@ -177,50 +179,58 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     _setup_logging()
-    _load_env()
+    from .catalog_process import prepare_catalog_process
 
-    logger = logging.getLogger(__name__)
-    logger.info("Starting hermes-agent ACP adapter")
+    with prepare_catalog_process(enabled=args.catalog_process) as catalog:
+        _load_env()
+        if catalog is not None:
+            catalog.hydrate()
 
-    # Ensure the project root is on sys.path so ``from run_agent import AIAgent`` works
-    project_root = project_root_str()
-    if project_root not in sys.path:
-        sys.path.insert(0, project_root)
+        logger = logging.getLogger(__name__)
 
-    # One TLS authority: trust the OS store before any outbound call (bare
-    # requests/urllib included) resolves a CA bundle — see agent/ssl_verify.py.
-    # This console script bypasses hermes_cli.main, which does the same.
-    from agent.ssl_verify import install_truststore
+        # Ensure the project root is on sys.path so ``from run_agent import AIAgent`` works
+        project_root = project_root_str()
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
 
-    install_truststore()
+        # One TLS authority: trust the OS store before any outbound call (bare
+        # requests/urllib included) resolves a CA bundle — see agent/ssl_verify.py.
+        # This console script bypasses hermes_cli.main, which does the same.
+        from agent.ssl_verify import install_truststore
 
-    import acp
-    from .server import HermesACPAgent
+        install_truststore()
+        logger.info("Starting hermes-agent ACP adapter")
 
-    # Windows: import the configured memory provider (and numpy) on the main thread before
-    # the ACP stdin-reader thread starts. A first-time native-extension import racing another
-    # thread's import chain deadlocked in create_module and session/new never answered (#58083).
-    if sys.platform == "win32":
-        _warm_memory_provider_import(logger)
+        import acp
+        from .server import HermesACPAgent
 
-    # MCP discovery and execution belong to the gateway daemon; this process is a viewer.
-    agent = HermesACPAgent()
+        # Windows: import the configured memory provider (and numpy) on the main thread before
+        # the ACP stdin-reader thread starts. A first-time native-extension import racing another
+        # thread's import chain deadlocked in create_module and session/new never answered (#58083).
+        if sys.platform == "win32":
+            _warm_memory_provider_import(logger)
 
-    async def serve():
-        # MCP and execution belong to the daemon. Close only this viewer, while
-        # its event loop is still alive, including on protocol/transport errors.
+        # MCP discovery and execution belong to the gateway daemon; this process is a viewer.
+        agent = HermesACPAgent()
+        if catalog is not None:
+            agent.session_manager._startup_catalog_process = catalog
+        agent.session_manager.preload_default_model_state()
+
+        async def serve():
+            # MCP and execution belong to the daemon. Close only this viewer, while
+            # its event loop is still alive, including on protocol/transport errors.
+            try:
+                await acp.run_agent(agent, use_unstable_protocol=True)
+            finally:
+                await agent.aclose()
+
         try:
-            await acp.run_agent(agent, use_unstable_protocol=True)
-        finally:
-            await agent.aclose()
-
-    try:
-        asyncio.run(serve())
-    except KeyboardInterrupt:
-        logger.info("Shutting down (KeyboardInterrupt)")
-    except Exception:
-        logger.exception("ACP agent crashed")
-        sys.exit(1)
+            asyncio.run(serve())
+        except KeyboardInterrupt:
+            logger.info("Shutting down (KeyboardInterrupt)")
+        except Exception:
+            logger.exception("ACP agent crashed")
+            sys.exit(1)
     # No ended_at stamp here: sessions are daemon-owned and may have other viewers or queued work.
     # The owner ends an ACP session when its last viewer detaches with an idle FIFO, and at gateway
     # stop (gateway/session_acp_lifecycle.py, #118216).

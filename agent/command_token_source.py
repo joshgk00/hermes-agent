@@ -43,7 +43,8 @@ def materialize_probe_api_key(api_key: object) -> str:
         token = api_key() if callable(api_key) else api_key
     except Exception:
         return ""
-    return token.strip() if isinstance(token, str) else ""
+    cleaned = token.strip() if isinstance(token, str) else ""
+    return "" if cleaned == "no-key-required" else cleaned
 
 
 def _mint(command: str, label: str) -> tuple[str, Optional[float]]:

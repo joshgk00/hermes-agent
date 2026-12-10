@@ -10,6 +10,7 @@ from hermes_cli.stale_modules import drop_stale_root_modules
 drop_stale_root_modules()
 
 import copy
+from hermes_cli.config_copy import PreparedConfigCopy, copy_cached_config_data, copy_config_data
 import difflib
 import json
 import logging
@@ -1051,7 +1052,7 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
     Catches common YAML mistakes that otherwise surface as confusing runtime errors."""
     if config is None:
         try:
-            config = load_config()
+            config = load_config_readonly()
         except Exception as exc:
             from hermes_cli.config_home import config_load_issue
             return [config_load_issue(exc)]
@@ -1631,7 +1632,7 @@ def _raw_config_cache_hit(path_key: str, cache_key: tuple[Any, ...]) -> Optional
 def _raw_config_cache_store(path_key: str, cache_key: tuple[Any, ...], data: dict[str, Any]) -> None:
     """Publish ``data`` (caller-owned copy) as the raw config for ``path_key`` at ``cache_key``.
     One whole-tuple replace, so the lock-free readers see either the old or the new entry."""
-    _RAW_CONFIG_CACHE[path_key] = (*cache_key, data)
+    _RAW_CONFIG_CACHE[path_key] = (*cache_key, data, PreparedConfigCopy(data))
 
 
 def _worker_config_snapshot() -> Optional[dict[str, Any]]:
@@ -1662,7 +1663,7 @@ def _read_raw_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
         cache_key = config_cache_version(config_path)
         hit = _raw_config_cache_hit(str(config_path), cache_key)
         if hit is not None:
-            return copy.deepcopy(hit) if want_deepcopy else hit
+            return copy_cached_config_data(hit, _RAW_CONFIG_CACHE.get(str(config_path))) if want_deepcopy else hit
     except Exception:
         pass
 
@@ -1678,7 +1679,7 @@ def _read_raw_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
         path_key = str(config_path)
         hit = _raw_config_cache_hit(path_key, cache_key)
         if hit is not None:
-            return copy.deepcopy(hit) if want_deepcopy else hit
+            return copy_cached_config_data(hit, _RAW_CONFIG_CACHE.get(str(config_path))) if want_deepcopy else hit
 
         try:
             data = read_config_doc(config_path) or {}
@@ -1691,7 +1692,7 @@ def _read_raw_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
         _CONFIG_PARSE_FAILURES.pop(path_key, None)  # the file reads now (a transient error left the record)
         # The cache stores its own deepcopy. The readonly path returns THAT object (identity
         # invariant: later cache hits return the same dict); the mutable path returns the parse.
-        cached_copy = copy.deepcopy(data)
+        cached_copy = copy_config_data(data)
         _raw_config_cache_store(path_key, cache_key, cached_copy)
         return data if want_deepcopy else cached_copy
 
@@ -2096,7 +2097,7 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
             _, fast_sig = _load_config_cache_sig(config_path, ignore_user=ignored)
             hit = _load_config_cache_hit(path_key, fast_sig)
             if hit is not None:
-                return copy.deepcopy(hit) if want_deepcopy else hit
+                return copy_cached_config_data(hit, _LOAD_CONFIG_CACHE.get(path_key)) if want_deepcopy else hit
     except Exception:
         # Any surprise here falls through to the locked path, which is the
         # original fully-defensive implementation.
@@ -2111,9 +2112,9 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
 
         hit = _load_config_cache_hit(path_key, cache_sig)
         if hit is not None:
-            return copy.deepcopy(hit) if want_deepcopy else hit
+            return copy_cached_config_data(hit, _LOAD_CONFIG_CACHE.get(path_key)) if want_deepcopy else hit
 
-        config = copy.deepcopy(DEFAULT_CONFIG)
+        config = copy_config_data(DEFAULT_CONFIG)
 
         if user_sig is not None:
             try:
@@ -2138,28 +2139,28 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
             except Exception as e:
                 lkg_copy = _last_known_good_fallback(config_path, path_key, cache_sig, e)
                 if lkg_copy is not None:
-                    return copy.deepcopy(lkg_copy) if want_deepcopy else lkg_copy
+                    return copy_config_data(lkg_copy) if want_deepcopy else lkg_copy
                 # Defaults stand in for the unreadable file: never the next last-known-good,
                 # never saveable, and cached like the LKG path.
                 fallback = FailedConfigRead(
                     _merge_managed_overlay(_expand_env_vars(_canonicalize_config(config)))[0], error=e)
                 if cache_sig is not None:
                     _LOAD_CONFIG_CACHE[path_key] = (*cache_sig, fallback, {})
-                return copy.deepcopy(fallback) if want_deepcopy else fallback
+                return copy_config_data(fallback) if want_deepcopy else fallback
 
         normalized = _canonicalize_config(config)
         expanded, managed_config = _merge_managed_overlay(_expand_env_vars(normalized))
-        _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded)
+        _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy_config_data(expanded)
         _note_policy("note_config_policy", (expanded.get("security") or {}).get("redact_secrets"))
         if cache_sig is not None:
             # The cache stores its own deepcopy so load_config() callers can mutate freely while
             # load_config_readonly() callers all see the same stable object. The env snapshot
             # records the values this expansion was made against so later loads detect drift.
-            cached_copy = copy.deepcopy(expanded)
+            cached_copy = copy_config_data(expanded)
             env_snapshot = _env_ref_snapshot(normalized)
             if managed_config:
                 _env_ref_snapshot(managed_config, env_snapshot)
-            _LOAD_CONFIG_CACHE[path_key] = (*cache_sig, cached_copy, env_snapshot)
+            _LOAD_CONFIG_CACHE[path_key] = (*cache_sig, cached_copy, env_snapshot, PreparedConfigCopy(cached_copy))
             # Readonly path returns the same object later calls will see (identity invariant).
             if not want_deepcopy:
                 return cached_copy

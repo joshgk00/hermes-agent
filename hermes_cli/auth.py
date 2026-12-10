@@ -1219,8 +1219,8 @@ def _config_selects_provider(normalized: str) -> bool:
     Anthropic credentials for that slot even when the main model is another provider; otherwise
     Claude Code OAuth entries get pruned by ``load_pool("anthropic")`` and MoA advisors fail with
     "no ANTHROPIC_API_KEY" while the picker says Anthropic is logged in."""
-    from hermes_cli.config import load_config
-    cfg = load_config()
+    from hermes_cli.config import load_config_readonly
+    cfg = load_config_readonly()
     if _slot_selects(cfg.get("model"), normalized):
         return True
     # ``auxiliary.<task>.provider: <id>`` selects the provider for that task the same way a MoA

@@ -20,6 +20,33 @@ from pm.filesystem import long_root, native
 from pm.package import InstallError
 
 
+RUNTIME_INVALID_EXIT = 78
+_RUNTIME_IMPORTS = "import packaging, tomli_w, truststore; from ruamel.yaml import YAML"
+def _probe_launch(timeout: float = 30) -> str:
+    """Validate before importing the worker or dispatching any operation."""
+    return f"""
+import os, runpy, sys, threading, traceback
+def expired():
+    sys.stderr.write('PM dependency validation timed out\\n')
+    sys.stderr.flush()
+    os._exit({RUNTIME_INVALID_EXIT})
+timer = threading.Timer({timeout!r}, expired)
+timer.daemon = True
+timer.start()
+try:
+    exec({_RUNTIME_IMPORTS!r})
+except BaseException:
+    traceback.print_exc()
+    sys.exit({RUNTIME_INVALID_EXIT})
+finally:
+    timer.cancel()
+    timer.join()
+script = sys.argv.pop(1)
+sys.argv[0] = script
+runpy.run_path(script, run_name='__main__')
+"""
+
+
 def runtime_environment() -> dict[str, str]:
     """Do not let an activated application or a uv caller select PM's imports."""
     from hermes_constants import get_hermes_home
@@ -114,7 +141,7 @@ def _validate(python: Path, env: dict[str, str]) -> str:
     try:
         checked = subprocess.run(
             [str(python), "-I", "-B", "-c",
-             "import packaging, tomli_w, truststore; from ruamel.yaml import YAML"],
+             _RUNTIME_IMPORTS],
             env=env, capture_output=True, text=True, timeout=30,
             check=False,
         )
@@ -150,7 +177,7 @@ def _hold_for_children(environment: Path) -> None:
 
 def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False,
                     project: Path | None = None, bootstrap: bool = True,
-                    cache: Path | None = None) -> Path:
+                    cache: Path | None = None, _defer_validation: bool = False) -> Path:
     """Publish a locked PM environment without resolving the application.
 
     Generations are immutable after publication. Failed preparation leaves the
@@ -159,6 +186,8 @@ def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False
     from pm.lock import _write
     from pm.runtime_stage import stage_runtime  # noqa: TID251
 
+    if _defer_validation and bootstrap:
+        raise ValueError("Only a passive worker probe can defer runtime validation")
     project = project or Path(__file__).resolve().parent
     identity = _inputs(project, python)
     env = runtime_environment()
@@ -173,7 +202,8 @@ def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False
         # home under a symlink (/home -> /var/home) that is still this interpreter.
         if fact.get("inputs") in (identity, _inputs(project, python, as_spelled=True)):
             environment = root / fact["generation"]
-            if (environment / "pm-runtime.json").is_file() and not _validate(_python(environment), env):
+            if ((environment / "pm-runtime.json").is_file()
+                    and (_defer_validation or not _validate(_python(environment), env))):
                 _hold_for_children(environment)
                 return _python(environment)
         if not bootstrap:
@@ -236,8 +266,11 @@ def collect_runtime_generations(root: Path) -> list[Path]:
 
 
 
-def runtime_python(*, bootstrap: bool = True, cache: Path | None = None) -> Path:
+def runtime_python(*, bootstrap: bool = True, cache: Path | None = None,
+                   _defer_validation: bool = False) -> Path:
     """Resolve PM without selecting, repairing, or importing the app environment."""
+    if _defer_validation and bootstrap:
+        raise ValueError("Only a passive worker probe can defer runtime validation")
     if is_runtime():
         return Path(sys.executable)
     from pm.environments import install_state_dir
@@ -273,17 +306,31 @@ def runtime_python(*, bootstrap: bool = True, cache: Path | None = None) -> Path
         raise InstallError("pm-runtime", "pinned uv and Python are unavailable")
     uv, python = tools
     return prepare_runtime(uv, python, install_state_dir(project) / "pm-runtime",
-                           bootstrap=bootstrap, cache=cache)
+                           bootstrap=bootstrap, cache=cache, _defer_validation=_defer_validation)
 
 
 def runtime_command(script: Path, args: tuple[str, ...] | list[str] = (), *,
-                    bootstrap: bool = True, cache: Path | None = None) -> list[str]:
-    """One launch contract for mutable venvs and resident signed payloads."""
+                    bootstrap: bool = True, cache: Path | None = None,
+                    probe: bool = False) -> list[str]:
+    """One launch contract for mutable venvs and resident signed payloads.
+
+    A passive worker probe validates imports in the worker before dispatch,
+    retaining the thirty-second bound without a throwaway interpreter. Ordinary
+    callers still validate before returning a path and retain bootstrap/repair.
+    """
+    if probe and bootstrap:
+        raise ValueError("A runtime probe cannot bootstrap dependencies")
     resident = _resident_runtime()
     if resident is None:
-        python = runtime_python(bootstrap=bootstrap, cache=cache)
+        options = {"_defer_validation": True} if probe else {}
+        python = runtime_python(bootstrap=bootstrap, cache=cache, **options)
+        if probe:
+            return [str(python), "-I", "-B", "-c", _probe_launch(), str(script), *args]
         return [str(python), "-I", "-B", str(script), *args]
     python, site = resident
+    if probe:
+        launcher = "import sys; sys.path.insert(0,sys.argv.pop(1));\n" + _probe_launch()
+        return [str(python), "-I", "-S", "-B", "-c", launcher, str(site), str(script), *args]
     launcher = (
         "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
         "script=sys.argv.pop(1); sys.argv[0]=script; runpy.run_path(script,run_name='__main__')"

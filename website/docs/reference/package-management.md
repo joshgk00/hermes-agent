@@ -378,6 +378,13 @@ installs are disabled. It never bootstraps PM for a probe. If the manager
 runtime is unavailable, it returns false without downloading tools or
 dependencies. Run an explicit `hermes pm install` to prepare PM first.
 
+For this passive check, the worker validates PM's dependency imports before
+dispatching the request, with the same thirty-second limit as runtime preparation.
+The same process then performs the check, avoiding a second interpreter startup.
+Failed imports, a missing interpreter, or a validation timeout return false; the
+probe never repairs PM. Ordinary runtime acquisition still validates before
+returning an interpreter and retains its normal bootstrap and repair behavior.
+
 Native bundles and Docker images stage this same PM lock through the shared
 runtime builder. Termux supplies its verified offline wheelhouse to that
 builder. Nix builds the PM lock as a separate derivation. Packaged workers use

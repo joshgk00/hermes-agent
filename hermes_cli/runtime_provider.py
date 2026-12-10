@@ -13,6 +13,7 @@ import logging
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
@@ -81,6 +82,10 @@ def deferred_token_mint():
 def load_config():
     frozen = _FROZEN_RUNTIME_CONFIG.get()
     return copy.deepcopy(frozen) if frozen is not None else _config_mod.load_config()
+
+
+def load_config_readonly():
+    return _config_mod.load_config_readonly()
 
 
 def get_compatible_custom_providers(config=None):
@@ -575,13 +580,13 @@ def _auto_detect_local_model(base_url: str) -> str:
 def _get_model_config() -> dict[str, Any]:
     """``model`` config section with ``model`` accepted as an alias for ``default``, a dict
     ``default`` split into model/provider, and a local single-model server auto-detected."""
-    config = load_config()
+    config = load_config_readonly()
     model_cfg = config.get("model")
     if isinstance(model_cfg, str) and model_cfg.strip():
         return {"default": model_cfg.strip()}
     if not isinstance(model_cfg, dict):
         return {}
-    cfg = dict(model_cfg)
+    cfg = deepcopy(model_cfg)
     if not cfg.get("default") and cfg.get("model"):
         cfg["default"] = cfg["model"]
     _default = cfg.get("default")
@@ -1169,7 +1174,7 @@ _LOCAL_BYPASS_CLOUD_HOSTS = ("openrouter.ai", "anthropic.com", "openai.com")
 def _raise_if_provider_disabled(requested_provider: str) -> None:
     """Honour ``providers.<name>.enabled: false`` for built-ins too (the custom lookup gate only
     covers custom blocks); a typed error lets the fallback chain advance."""
-    full_cfg = load_config()
+    full_cfg = load_config_readonly()
     provs_cfg = full_cfg.get("providers") if isinstance(full_cfg, dict) else None
     block = provs_cfg.get(requested_provider) if isinstance(provs_cfg, dict) else None
     if isinstance(block, dict) and not _config_mod.is_provider_enabled(block):

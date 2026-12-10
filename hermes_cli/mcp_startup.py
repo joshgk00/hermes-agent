@@ -18,6 +18,7 @@ _mcp_discovery_lock = threading.Lock()
 _mcp_discovery_started: set[str] = set()
 _mcp_discovery_thread: dict[str, threading.Thread] = {}
 _mcp_discovery_deferred: Optional[threading.Timer] = None
+_mcp_schema_ready: dict[str, threading.Event] = {}
 # Process-wide MCP server-name allowlist derived from ``-t/--toolsets``.
 # ``None`` = no filter (spawn every configured server). Set once at CLI
 # startup by ``set_mcp_server_filter`` and honored by every discovery path
@@ -90,8 +91,12 @@ def _servers_awaiting_connect() -> list[str]:
     return pending if _mcp_server_filter is None else [n for n in pending if n in _mcp_server_filter]
 
 
-def start_background_mcp_discovery(*, logger, thread_name: str) -> None:
+def start_background_mcp_discovery(*, logger, thread_name: str, cache_first: bool = False) -> None:
     """Spawn one background MCP discovery thread per profile home.
+
+    ``cache_first`` lets ACP wait for validated schemas while eager connections
+    continue. Live joins still wait for connections, and first calls join their
+    owning connection attempt. Other entrypoints retain eager readiness.
 
     If the first run exits without connecting any server (e.g. startup cancellation / OOM restart),
     later calls may retry instead of pinning the profile in "already started" with zero MCP tools.
@@ -126,6 +131,12 @@ def start_background_mcp_discovery(*, logger, thread_name: str) -> None:
         if not _has_configured_mcp_servers():
             return
 
+        ready = threading.Event() if cache_first else None
+        if ready is not None:
+            _mcp_schema_ready[home_key] = ready
+        else:
+            _mcp_schema_ready.pop(home_key, None)
+
         # Bare threads start from an empty context: run discovery under a copy of the caller's, so
         # the context-local HERMES_HOME override (multi-profile dashboard/desktop backends, #67605)
         # AND the profile's secret scope reach it. Without the scope a session switched to profile
@@ -134,7 +145,10 @@ def start_background_mcp_discovery(*, logger, thread_name: str) -> None:
         # The config gate above already runs on the caller's thread, so it sees the same context.
         def _discover() -> None:
             try:
-                _discover_mcp_tools_without_interactive_oauth()
+                if ready is None:
+                    _discover_mcp_tools_without_interactive_oauth()
+                else:
+                    _discover_mcp_tools_without_interactive_oauth(on_schemas_ready=ready.set)
                 try:
                     if not _any_mcp_connected():
                         logger.warning("Background MCP discovery completed with zero connected servers")
@@ -143,6 +157,8 @@ def start_background_mcp_discovery(*, logger, thread_name: str) -> None:
             except Exception:
                 logger.debug("Background MCP tool discovery failed", exc_info=True)
             finally:
+                if ready is not None:
+                    ready.set()
                 with _mcp_discovery_lock:
                     _mcp_discovery_thread.pop(home_key, None)
 
@@ -195,7 +211,7 @@ def _discovery_gil_budget() -> Iterator[None]:
         sys.setswitchinterval(prev)
 
 
-def _discover_mcp_tools_without_interactive_oauth() -> None:
+def _discover_mcp_tools_without_interactive_oauth(*, on_schemas_ready=None) -> None:
     """Run MCP discovery without letting OAuth read from the user's stdin."""
     try:
         from tools.mcp.auth import suppress_interactive_oauth
@@ -208,10 +224,12 @@ def _discover_mcp_tools_without_interactive_oauth() -> None:
         # Only pass the kwarg when a filter is set: many tests (and any
         # out-of-tree caller) stub discover_mcp_tools with a zero-arg
         # callable, and the unfiltered call shape is unchanged.
-        if _mcp_server_filter is None:
-            discover_mcp_tools()
-        else:
-            discover_mcp_tools(allowed_mcp_names=_mcp_server_filter)
+        kwargs = {}
+        if on_schemas_ready is not None:
+            kwargs["on_schemas_ready"] = on_schemas_ready
+        if _mcp_server_filter is not None:
+            kwargs["allowed_mcp_names"] = _mcp_server_filter
+        discover_mcp_tools(**kwargs)
 
 
 def defer_background_mcp_discovery(*, logger, thread_name: str, delay: float | None) -> None:
@@ -258,7 +276,10 @@ def start_deferred_mcp_discovery_now() -> None:
 
 
 def wait_for_mcp_discovery(timeout: float | None = None, *, single_query: bool = False) -> None:
-    """Wait for background MCP discovery before the first tool snapshot.
+    """Wait for MCP schemas before the first tool snapshot.
+
+    ACP can use a valid cached manifest while reconnecting; a single-query
+    caller always waits for the live discovery pass instead.
 
     ``join`` returns the instant discovery completes, so this only blocks for a still-pending
     server's real connect time. ``single_query`` uses ``mcp_single_query_discovery_timeout``
@@ -268,7 +289,12 @@ def wait_for_mcp_discovery(timeout: float | None = None, *, single_query: bool =
     thread = _current_home_thread()
     if thread is None or not thread.is_alive():
         return
-    thread.join(timeout=_resolve_discovery_timeout(timeout, single_query=single_query))
+    bound = _resolve_discovery_timeout(timeout, single_query=single_query)
+    ready = _mcp_schema_ready.get(hermes_home_key())
+    if ready is not None and not single_query:
+        ready.wait(timeout=bound)
+    else:
+        thread.join(timeout=bound)
 
 
 def _current_home_thread() -> Optional[threading.Thread]:

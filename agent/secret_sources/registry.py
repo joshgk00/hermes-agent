@@ -16,6 +16,7 @@ import concurrent.futures
 import logging
 import os
 import threading
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, MutableMapping, Optional
@@ -222,7 +223,7 @@ def _fetch_with_timeout(source: SecretSource, cfg: dict, home_path: Path,
             finally:
                 reset_source_environment(token)
 
-        future = executor.submit(_fetch)
+        future = executor.submit(copy_context().run, _fetch)
         try:
             result = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
@@ -245,6 +246,29 @@ def _fetch_with_timeout(source: SecretSource, cfg: dict, home_path: Path,
 def _section(secrets_cfg: dict, name: str) -> dict:
     cfg = secrets_cfg.get(name)
     return cfg if isinstance(cfg, dict) else {}
+
+
+def _fetch_sources(ordered: list[SecretSource], secrets_cfg: dict, home_path: Path,
+                   env: MutableMapping[str, str]) -> list[tuple[SecretSource, dict, FetchResult]]:
+    """Fetch concurrently, return in merge order. Nothing is applied until all
+    fetches return, so every backend sees the same pre-merge environment.
+    Each source keeps its own wall-clock budget and the caller's profile scope.
+    """
+    if len(ordered) == 1:
+        source = ordered[0]
+        cfg = _section(secrets_cfg, source.name)
+        return [(source, cfg, _fetch_with_timeout(source, cfg, home_path, env))]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(ordered)),
+                                                 thread_name_prefix="secret-fetch")
+    try:
+        pending = []
+        for source in ordered:
+            cfg = _section(secrets_cfg, source.name)
+            future = pool.submit(copy_context().run, _fetch_with_timeout, source, cfg, home_path, env)
+            pending.append((source, cfg, future))
+        return [(source, cfg, future.result()) for source, cfg, future in pending]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _ordered_enabled_sources(secrets_cfg: dict, *, scope: Optional[str] = None) -> list[SecretSource]:
@@ -406,12 +430,9 @@ def apply_all(secrets_cfg: dict, home_path: Path,
     # Mapped outranks bulk regardless of list order.
     ordered = [s for s in enabled if s.shape == "mapped"] + [s for s in enabled if s.shape == "bulk"]
 
-    fetches: list[tuple[SecretSource, dict, FetchResult]] = []
+    fetches = _fetch_sources(ordered, secrets_cfg, home_path, env)
     protected: dict[str, str] = {}  # var → source that protects it
-    for source in ordered:
-        cfg = _section(secrets_cfg, source.name)
-        result = _fetch_with_timeout(source, cfg, home_path, env)
-        fetches.append((source, cfg, result))
+    for source, cfg, _ in fetches:
         try:
             for var in source.protected_env_vars(cfg):
                 protected.setdefault(var, source.name)

@@ -403,8 +403,8 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     def _mcp_allowlist(plugin_id: str) -> list[str]:
         """Operator-granted MCP server allowlist; missing/unreadable -> [] (default-deny)."""
         try:
-            from hermes_cli.config import load_config
-            cfg = load_config() or {}
+            from hermes_cli.config import load_config_readonly
+            cfg = load_config_readonly() or {}
         except Exception:
             return []
         allowlist = (_facade()._plugin_settings_entry(cfg, plugin_id) or {}).get("mcp_allowlist")
@@ -418,9 +418,9 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         if self.manifest.source == "bundled":
             return True
         try:
-            from hermes_cli.config import load_config
+            from hermes_cli.config import load_config_readonly
             with _facade()._plugin_home_scope(self._manager.owner_home):
-                cfg = load_config() or {}
+                cfg = load_config_readonly() or {}
         except Exception:
             return False  # fail closed: better to break the override than silently grant it
         # Pass THIS manager's profile-scoped config so a multi-profile process never consults the

@@ -6,10 +6,17 @@ Every operation owns its parser/emitter; instances must not be shared by threads
 
 from contextlib import suppress
 from io import StringIO
+from copy import deepcopy
+from functools import lru_cache
 from typing import Any, IO, overload
 
 from ruamel.yaml import YAML
 from ruamel.yaml.emitter import RoundTripEmitter
+
+try:
+    from ruamel.yaml import CParser
+except ImportError:  # pure-Python platforms (e.g. Windows ARM64) have no clib
+    CParser = None
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.events import MappingEndEvent
 from ruamel.yaml.resolver import VersionedResolver
@@ -61,23 +68,48 @@ def _release_loader(yaml: YAML) -> None:
 def _load(document: str | bytes, *, pure: bool) -> Any:
     yaml = YAML(typ="safe", pure=pure)
     yaml.version = (1, 1)
+    # The native parser already fixes resolution to yaml.version. Avoid the
+    # versioned resolver probing a nonexistent Python scanner for every scalar.
+    # The Python parser retains directive-aware resolution, including fallback.
+    if CParser is not None and yaml.Parser is CParser:
+        yaml.Resolver = _Yaml11Resolver
     try:
         return yaml.load(document)
     finally:
         _release_loader(yaml)
 
 
-def safe_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:
-    """Read standard YAML data; existing configs use YAML 1.1 booleans.
-
-    The pure parser defines what parses: Windows ARM64 has no C extension, and libyaml rejects
-    documents the pure parser accepts (``[{url: http://h}]``), so a C rejection is re-read pure.
-    """
-    document = stream if isinstance(stream, (str, bytes)) else stream.read()
+def _load_document(document: str | bytes) -> Any:
     try:
         return _load(document, pure=False)
     except YAMLError:
         return _load(document, pure=True)
+
+
+@lru_cache(maxsize=8)
+def _cached_document(document: str | bytes) -> Any:
+    return _load_document(document)
+
+
+@lru_cache(maxsize=128)
+def _cached_small_document(document: str | bytes) -> Any:
+    return _load_document(document)
+
+
+def safe_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:
+    """Read YAML 1.1 with independent mutable results on every call.
+
+    Config and plugin discovery revisit the same documents during startup.
+    Separate bounded caches retain small manifests and large configuration
+    documents by exact content; expansion still belongs to each caller.
+    C-parser rejections retry pure Python. No cache is written to disk.
+    """
+    document = stream if isinstance(stream, (str, bytes)) else stream.read()
+    if isinstance(document, (str, bytes)) and len(document) < 8192:
+        return deepcopy(_cached_small_document(document))
+    if isinstance(document, (str, bytes)) and 8192 <= len(document) <= 1024 * 1024:
+        return deepcopy(_cached_document(document))
+    return _load_document(document)
 
 
 @overload

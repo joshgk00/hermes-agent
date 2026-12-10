@@ -14,7 +14,7 @@ import uuid
 from pm import paths, plugin_inputs
 from pm.package import InstallError, Runner, StatePackage
 from pm.plugin_inputs import Candidates, Members, PluginInput, Selection
-from pm.runtime import is_runtime, runtime_command, runtime_environment
+from pm.runtime import RUNTIME_INVALID_EXIT, is_runtime, runtime_command, runtime_environment
 from pm.worker_operations import OPERATIONS
 
 
@@ -83,7 +83,8 @@ def _worker_command(spec, arguments, worker: Path, environment: dict, launch=Non
         environment["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
         return command
     if spec.bootstrap == "never":
-        return launch(worker, bootstrap=False, cache=cache)
+        probe = spec is OPERATIONS["venv_is_current"]
+        return launch(worker, bootstrap=False, cache=cache, **({"probe": True} if probe else {}))
     return launch(worker, cache=cache)
 
 
@@ -116,12 +117,12 @@ class _SharedWorker:
         self._process: subprocess.Popen | None = None
         self._command: list[str] | None = None
 
-    def launch(self, script: Path, *, bootstrap: bool = True, cache: Path | None = None) -> list[str]:
+    def launch(self, script: Path, *, bootstrap: bool = True, cache: Path | None = None, probe: bool = False) -> list[str]:
         """:func:`pm.runtime.runtime_command`, resolved once per block: resolving it validates the PM
         runtime in a child interpreter, which a pass of many requests otherwise paid per request."""
-        key = (str(script), bootstrap, None if cache is None else str(cache))
+        key = (str(script), bootstrap, None if cache is None else str(cache), probe)
         if key not in self._commands:
-            self._commands[key] = runtime_command(script, bootstrap=bootstrap, cache=cache)
+            self._commands[key] = runtime_command(script, bootstrap=bootstrap, cache=cache, probe=probe)
         return list(self._commands[key])
 
     def process(self, command: list[str], environment: dict) -> subprocess.Popen:
@@ -180,7 +181,20 @@ def one_worker():
             session.close()
 
 
-def _exchange(process, message, *, callbacks, pause_event):
+def _missing_worker_result(process, operation):
+    from pm.runtime import RUNTIME_INVALID_EXIT
+
+    try:
+        exit_code = process.wait(timeout=5) if process is not None else None
+    except Exception:
+        exit_code = None
+    if operation == "venv_is_current" and (process is None or exit_code == RUNTIME_INVALID_EXIT):
+        return InstallError("pm-runtime", "checker dependencies failed validation",
+                            "run `hermes pm install` to repair the independent PM runtime")
+    return InstallError("pm", "worker exited without a result", "check the worker diagnostics on stderr")
+
+
+def _exchange(process, message, *, callbacks, pause_event, operation=None):
     """Send *message* to *process* and serve its callbacks until its result: ``(response, callback error)``."""
     request_id = message["id"]
     assert process.stdin is not None and process.stdout is not None
@@ -207,14 +221,20 @@ def _exchange(process, message, *, callbacks, pause_event):
                 return
 
     try:
-        send(message)
+        try:
+            send(message)
+        except (BrokenPipeError, OSError) as exc:
+            raise _missing_worker_result(process, operation) from exc
         if pause_event is not None:
             monitor = threading.Thread(target=watch_pause, daemon=True)
             monitor.start()
         while True:
-            line = process.stdout.readline()
+            try:
+                line = process.stdout.readline()
+            except OSError as exc:
+                raise _missing_worker_result(process, operation) from exc
             if not line:
-                raise InstallError("pm", "worker exited without a result", "check the worker diagnostics on stderr")
+                raise _missing_worker_result(process, operation)
             response = json.loads(line)
             if response["id"] != request_id:
                 raise InstallError("pm", "worker returned a different request id")
@@ -267,16 +287,20 @@ def _request(operation, arguments, *, callbacks=None, pause_event=None, project_
             message["environment"] = environment
             process = session.process(command, environment)
             try:
-                response, callback_error = _exchange(process, message, callbacks=callbacks, pause_event=pause_event)
+                response, callback_error = _exchange(process, message, callbacks=callbacks, pause_event=pause_event, operation=operation)
             except BaseException:
                 session.close(terminate=True)  # mid-request: its protocol state is unknown
                 raise
         else:
-            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  text=True, encoding="utf-8", env=environment) as process:
+            try:
+                process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           text=True, encoding="utf-8", env=environment)
+            except OSError as exc:
+                raise _missing_worker_result(None, operation) from exc
+            with process:
                 try:
                     response, callback_error = _exchange(process, message, callbacks=callbacks,
-                                                         pause_event=pause_event)
+                                                         pause_event=pause_event, operation=operation)
                     process.stdin.close()
                     if process.wait(timeout=5):
                         raise InstallError("pm", "worker exited unsuccessfully")

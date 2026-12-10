@@ -1,6 +1,7 @@
 """Tests for the hermes_cli models module."""
 
 import json
+from contextlib import contextmanager
 import pytest
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -17,6 +18,14 @@ from hermes_cli.models import (
 import hermes_cli.models as _models_mod
 from hermes_cli import models_local
 from hermes_cli import models_validate
+
+
+@contextmanager
+def _patch_loaded_config(**kwargs):
+    """Both config APIs must see the same fixture when helpers mix them."""
+    with patch("hermes_cli.config.load_config", **kwargs) as loader, \
+            patch("hermes_cli.config.load_config_readonly", loader):
+        yield loader
 
 
 class TestFetchOpenRouterModels:
@@ -544,10 +553,7 @@ class TestLocalOllamaModelDiscovery:
 
         server, port = _start_fake_ollama_server()
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": f"http://127.0.0.1:{port}"}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": f"http://127.0.0.1:{port}"}}}):
                 assert provider_model_ids("ollama", force_refresh=True) == [
                     "qwen3:1.7b",
                     "llama3.2:1b",
@@ -560,10 +566,7 @@ class TestLocalOllamaModelDiscovery:
 
         server, port = _start_fake_ollama_server(models=[{"name": "old-model"}])
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": f"http://127.0.0.1:{port}"}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": f"http://127.0.0.1:{port}"}}}):
                 assert provider_model_ids("ollama", force_refresh=True) == ["old-model"]
                 _FakeOllamaTagsHandler.models_payload = [{"name": "new-model"}]
                 assert provider_model_ids("ollama", force_refresh=True) == ["new-model"]
@@ -616,7 +619,7 @@ class TestLocalOllamaModelDiscovery:
         from hermes_cli.models import _get_ollama_base_url
         from hermes_cli.models_local import should_use_ollama_native_catalog
 
-        with patch("hermes_cli.config.load_config", side_effect=RuntimeError("bad home")), patch(
+        with _patch_loaded_config(side_effect=RuntimeError("bad home")), patch(
             "hermes_cli.models_local.probe_ollama_local_models",
             return_value=None,
         ):
@@ -641,17 +644,14 @@ class TestLocalOllamaModelDiscovery:
     def test_provider_model_ids_ollama_cloud_config_uses_generic_catalog(self):
         from hermes_cli.models import provider_model_ids
 
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={
+        with _patch_loaded_config(return_value={
                 "providers": {
                     "ollama": {
                         "base_url": "https://ollama.com/v1",
                         "api_key": "cloud-key",
                     }
                 }
-            },
-        ), patch("hermes_cli.models_local.fetch_ollama_local_models") as fetch_local, patch(
+            }), patch("hermes_cli.models_local.fetch_ollama_local_models") as fetch_local, patch(
             "hermes_cli.models.fetch_api_models",
             return_value=["qwen3:1.7b"],
         ) as fetch_generic:
@@ -667,17 +667,14 @@ class TestLocalOllamaModelDiscovery:
         from hermes_cli.models_local import _get_ollama_request_headers
 
         monkeypatch.setenv("TEST_OLLAMA_API_KEY", "env-key")
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={
+        with _patch_loaded_config(return_value={
                 "providers": {
                     "ollama": {
                         "base_url": "https://ollama.internal/v1",
                         "key_env": "TEST_OLLAMA_API_KEY",
                     }
                 }
-            },
-        ):
+            }):
             assert _get_ollama_request_headers() == {
                 "Authorization": "Bearer env-key"
             }
@@ -686,17 +683,14 @@ class TestLocalOllamaModelDiscovery:
         from hermes_cli.models_local import _get_ollama_request_headers
 
         monkeypatch.setenv("TEST_OLLAMA_API_KEY_ALIAS", "alias-key")
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={
+        with _patch_loaded_config(return_value={
                 "providers": {
                     "ollama": {
                         "base_url": "https://ollama.internal/v1",
                         "api_key_env": "TEST_OLLAMA_API_KEY_ALIAS",
                     }
                 }
-            },
-        ):
+            }):
             assert _get_ollama_request_headers() == {
                 "Authorization": "Bearer alias-key"
             }
@@ -704,15 +698,12 @@ class TestLocalOllamaModelDiscovery:
     def test_provider_model_ids_ignores_active_non_ollama_custom_endpoint(self):
         from hermes_cli.models import provider_model_ids
 
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={
+        with _patch_loaded_config(return_value={
                 "model": {
                     "provider": "custom",
                     "base_url": "https://custom.example/v1",
                 }
-            },
-        ), patch(
+            }), patch(
             "hermes_cli.models_local.fetch_ollama_local_models",
             return_value=["qwen3:1.7b"],
         ) as fetch_local:
@@ -722,15 +713,12 @@ class TestLocalOllamaModelDiscovery:
     def test_ollama_cache_fingerprint_does_not_probe_custom_endpoint(self):
         from hermes_cli.models import _credential_fingerprint
 
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={
+        with _patch_loaded_config(return_value={
                 "model": {
                     "provider": "custom",
                     "base_url": "http://127.0.0.1:11434/v1",
                 }
-            },
-        ), patch("hermes_cli.models_local.probe_ollama_local_models") as probe_ollama:
+            }), patch("hermes_cli.models_local.probe_ollama_local_models") as probe_ollama:
             assert _credential_fingerprint("ollama")
         probe_ollama.assert_not_called()
 
@@ -741,10 +729,7 @@ class TestLocalOllamaModelDiscovery:
             "base_url": "http://127.0.0.1:11434",
             "api_key": "ollama-key-a",
         }
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={"providers": {"ollama": provider_config}},
-        ):
+        with _patch_loaded_config(return_value={"providers": {"ollama": provider_config}}):
             first = _credential_fingerprint("ollama")
             provider_config["api_key"] = "ollama-key-b"
             second = _credential_fingerprint("ollama")
@@ -755,17 +740,14 @@ class TestLocalOllamaModelDiscovery:
         from hermes_cli.models import _credential_fingerprint
 
         monkeypatch.setenv("TEST_OLLAMA_API_KEY", "ollama-key-a")
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={
+        with _patch_loaded_config(return_value={
                 "providers": {
                     "ollama": {
                         "base_url": "http://127.0.0.1:11434",
                         "key_env": "TEST_OLLAMA_API_KEY",
                     }
                 }
-            },
-        ):
+            }):
             first = _credential_fingerprint("ollama")
             monkeypatch.setenv("TEST_OLLAMA_API_KEY", "ollama-key-b")
             second = _credential_fingerprint("ollama")
@@ -839,10 +821,7 @@ class TestLocalOllamaModelDiscovery:
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}/v1"
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": base_url}}}):
                 rows = list_authenticated_providers(
                     user_providers={"local-llm": {"base_url": base_url}},
                     custom_providers=[],
@@ -864,10 +843,7 @@ class TestLocalOllamaModelDiscovery:
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}/v1"
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": base_url}}}):
                 rows = list_authenticated_providers(
                     current_provider="custom",
                     current_base_url=base_url,
@@ -900,7 +876,7 @@ class TestLocalOllamaModelDiscovery:
             return -1
 
         try:
-            with patch("hermes_cli.config.load_config", return_value=config), patch(
+            with _patch_loaded_config(return_value=config), patch(
                 "hermes_cli.config.save_config"
             ), patch("hermes_cli.auth._save_model_choice"), patch(
                 "hermes_cli.auth.deactivate_provider"
@@ -935,7 +911,7 @@ class TestLocalOllamaModelDiscovery:
             return -1
 
         try:
-            with patch("hermes_cli.config.load_config", return_value=config), patch(
+            with _patch_loaded_config(return_value=config), patch(
                 "hermes_cli.curses_ui.curses_radiolist",
                 side_effect=cancel_after_capturing_models,
             ), patch("builtins.print"):
@@ -961,10 +937,7 @@ class TestLocalOllamaModelDiscovery:
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}/v1"
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": base_url}}}):
                 rows = list_authenticated_providers(
                     user_providers={
                         "local-llm": {
@@ -991,10 +964,7 @@ class TestLocalOllamaModelDiscovery:
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}/v1"
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": base_url}}}):
                 rows = list_authenticated_providers(
                     user_providers={},
                     custom_providers=[{"name": "Local Ollama", "base_url": base_url}],
@@ -1015,10 +985,7 @@ class TestLocalOllamaModelDiscovery:
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}/v1"
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": base_url}}}):
                 rows = list_authenticated_providers(
                     user_providers={},
                     custom_providers=[
@@ -1042,7 +1009,7 @@ class TestLocalOllamaModelDiscovery:
         """Generated custom provider slugs should not block verified :11434 /api/tags discovery."""
         from hermes_cli.model_switch import list_authenticated_providers
 
-        with patch("hermes_cli.config.load_config", return_value={"providers": {}}), patch(
+        with _patch_loaded_config(return_value={"providers": {}}), patch(
             "hermes_cli.models_local.probe_ollama_local_models",
             return_value=["qwen3:1.7b"],
         ), patch("hermes_cli.models.fetch_api_models", return_value=[]) as fetch_api:
@@ -1083,10 +1050,7 @@ class TestLocalOllamaModelDiscovery:
         """provider=ollama with a cloud base URL should not fall into local /api/tags."""
         from hermes_cli.models_validate import validate_requested_model
 
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={"providers": {"ollama": {"base_url": "https://ollama.com/v1"}}},
-        ), patch("hermes_cli.models_local.probe_ollama_local_models") as probe_ollama, patch(
+        with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": "https://ollama.com/v1"}}}), patch("hermes_cli.models_local.probe_ollama_local_models") as probe_ollama, patch(
             "hermes_cli.models.probe_api_models",
             return_value={
                 "models": ["qwen3:1.7b"],
@@ -1110,10 +1074,7 @@ class TestLocalOllamaModelDiscovery:
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}"
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": base_url}}}):
                 result = validate_requested_model(
                     "llama3.2:1b",
                     "custom",
@@ -1136,10 +1097,7 @@ class TestLocalOllamaModelDiscovery:
         server, port = _start_fake_ollama_server(models=[])
         base_url = f"http://127.0.0.1:{port}"
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ):
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": base_url}}}):
                 result = validate_requested_model(
                     "qwen3:1.7b",
                     "custom",
@@ -1163,10 +1121,7 @@ class TestLocalOllamaModelDiscovery:
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}"
         try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ), patch(
+            with _patch_loaded_config(return_value={"providers": {"ollama": {"base_url": base_url}}}), patch(
                 "hermes_cli.model_switch.get_model_info",
                 return_value=None,
             ):
@@ -1359,17 +1314,14 @@ class TestLocalOllamaModelDiscovery:
 
     def test_validation_with_nonmatching_ollama_root_does_not_forward_config_headers(self):
 
-        with patch(
-            "hermes_cli.config.load_config",
-            return_value={
+        with _patch_loaded_config(return_value={
                 "providers": {
                     "ollama": {
                         "base_url": "https://ollama.internal/v1",
                         "extra_headers": {"Authorization": "Bearer secret"},
                     }
                 }
-            },
-        ), patch.object(models_local, "should_use_ollama_native_catalog", return_value=True), patch.object(models_local, "probe_ollama_local_models", return_value=[]
+            }), patch.object(models_local, "should_use_ollama_native_catalog", return_value=True), patch.object(models_local, "probe_ollama_local_models", return_value=[]
         ) as probe:
             models_validate.validate_requested_model(
                 "qwen3:1.7b",

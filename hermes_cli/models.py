@@ -879,12 +879,12 @@ def _get_provider_config_dict(provider: str) -> dict[str, Any]:
     if not key:
         return {}
     try:
-        from hermes_cli.config import load_config
-        providers_cfg = load_config().get("providers", {})
+        from hermes_cli.config import load_config_readonly
+        providers_cfg = load_config_readonly().get("providers", {})
         if isinstance(providers_cfg, dict):
             entry = providers_cfg.get(key) or providers_cfg.get(key.lower())
             if isinstance(entry, dict):
-                return entry
+                return copy.deepcopy(entry)
     except _CONFIG_ERRORS:
         pass
     return {}
@@ -893,10 +893,10 @@ def _get_provider_config_dict(provider: str) -> dict[str, Any]:
 def _get_model_config_dict() -> dict[str, Any]:
     """Return the main model config mapping, or an empty dict."""
     try:
-        from hermes_cli.config import load_config
-        model_cfg = load_config().get("model", {})
+        from hermes_cli.config import load_config_readonly
+        model_cfg = load_config_readonly().get("model", {})
         if isinstance(model_cfg, dict):
-            return model_cfg
+            return copy.deepcopy(model_cfg)
     except Exception:
         pass
     return {}
@@ -2327,11 +2327,14 @@ def probe_api_models(
     headers: dict[str, str] = {"User-Agent": hermes_user_agent()}
     if urllib.parse.urlparse(normalized).hostname == "generativelanguage.googleapis.com":
         headers["X-Goog-Api-Client"] = hermes_user_agent("hermes-agent")
-    if api_key and api_mode == "anthropic_messages":
-        headers["x-api-key"] = api_key
+    probe_key = str(api_key or "").strip()
+    if probe_key == "no-key-required":
+        probe_key = ""
+    if probe_key and api_mode == "anthropic_messages":
+        headers["x-api-key"] = probe_key
         headers["anthropic-version"] = "2023-06-01"
-    elif api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    elif probe_key:
+        headers["Authorization"] = f"Bearer {probe_key}"
     if isinstance(request_headers, dict):
         # Per-provider custom headers can contain secrets: merge last so endpoint config wins; never log.
         from hermes_cli.config import normalize_extra_headers

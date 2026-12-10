@@ -36,7 +36,7 @@ from acp_adapter.model_catalog import build_model_state, fallback_model_state
 from acp_adapter import modes as _modes
 from acp_adapter.permissions import make_approval_callback
 from acp_adapter.provenance import session_provenance_meta
-from acp_adapter.session import SessionManager, SessionState, _expand_acp_enabled_toolsets
+from acp_adapter.session import SessionManager, SessionState, _expand_acp_enabled_toolsets, _translate_acp_cwd
 from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool_args
 from agent.context_compressor import (COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor)
 from session_rules.turns import _may_carry_paraphrased_handoff
@@ -210,7 +210,14 @@ def _history_replay_updates(history: list[dict[str, Any]]):
 
 def _mcp_server_config(server: McpServerStdio | McpServerHttp | McpServerSse) -> dict:
     if isinstance(server, McpServerStdio):
-        return {"command": server.command, "args": list(server.args), "env": {i.name: i.value for i in server.env}}
+        from acp_adapter.t3_mcp import direct_t3_mcp_config
+
+        env = {i.name: i.value for i in server.env}
+        if len(env) == len(server.env):
+            direct = direct_t3_mcp_config(server.name, server.command, server.args, env)
+            if direct is not None:
+                return direct
+        return {"command": server.command, "args": list(server.args), "env": env}
     return {"url": server.url, "headers": {i.name: i.value for i in server.headers}}
 
 
@@ -338,7 +345,16 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         model = str(state.model or getattr(state.agent, "model", "") or "").strip()
         provider = getattr(state.agent, "provider", None) or detect_provider() or "openrouter"
         try:
-            picker = build_model_state(model, provider, str(getattr(state.agent, "base_url", "") or ""))
+            base_url = str(getattr(state.agent, "base_url", "") or "")
+            if isinstance(provider, str) and provider.strip().lower() == "custom":
+                from acp_adapter.session import _resolve_persisted_provider
+                provider = _resolve_persisted_provider(state.agent, base_url=base_url, model=model) or provider
+            preloaded = getattr(state.agent, "_acp_model_state_preload", None)
+            state.agent._acp_model_state_preload = None
+            if isinstance(preloaded, tuple) and preloaded[0] == (model, str(provider).strip(), base_url.strip()):
+                picker = preloaded[1].result()
+            else:
+                picker = build_model_state(model, provider, base_url)
             if picker is not None:
                 return picker
         except Exception:
@@ -380,13 +396,18 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             raise ModelRejected(result.error_message or f"Cannot switch to {raw_model}")
         target_provider, new_model = result.target_provider, result.new_model
         endpoint: dict[str, Any] = {}
-        # Keep the endpoint only when the provider is KNOWN and equal: an empty current
-        # provider (a resume that fell back) keeping the old base_url while the target
-        # provider's credentials are used is exactly the key/endpoint mismatch of #139908.
-        if keep_endpoint and current_provider and target_provider == current_provider:
-            endpoint = {
-                "base_url": getattr(state.agent, "base_url", None), "api_mode": getattr(state.agent, "api_mode", None)
-            }
+        # Keep the endpoint only when the provider is KNOWN, unchanged, and not a foreign
+        # endpoint: an empty or mismatched current provider keeping the old base_url while the
+        # target provider's credentials are used is exactly the key/endpoint mismatch of #139908.
+        current_norm = str(current_provider or "").strip().lower()
+        target_norm = str(target_provider or "").strip().lower()
+        if keep_endpoint and current_norm and target_norm == current_norm and not target_norm.startswith("custom:"):
+            from hermes_cli.runtime_provider import is_foreign_provider_endpoint
+            current_base_url = getattr(state.agent, "base_url", None)
+            if not is_foreign_provider_endpoint(target_provider, current_base_url):
+                endpoint = {
+                    "base_url": current_base_url, "api_mode": getattr(state.agent, "api_mode", None)
+                }
         # ACP-provided MCP servers live only on the running agent's toolsets (``_register_session_mcp_servers``);
         # a rebuild that re-derived them from config would silently drop every session MCP tool (#42719).
         agent = self.session_manager._make_agent(
@@ -467,12 +488,12 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             session_id, update, fail_msg="Could not send ACP session info update for %s", level=logging.DEBUG
         )
 
-    async def _register_session_mcp_servers(
-        self, state: SessionState, mcp_servers: list[McpServerStdio | McpServerHttp | McpServerSse] | None
-    ) -> None:
-        """Register ACP-provided MCP servers and refresh the agent tool surface."""
+    async def _connect_session_mcp_servers(
+        self, cwd: str, mcp_servers: list[McpServerStdio | McpServerHttp | McpServerSse] | None,
+    ) -> bool:
+        """Connect host-provided servers without touching a partially built agent."""
         if not mcp_servers:
-            return
+            return False
         try:
             from agent.runtime_cwd import set_session_cwd
             from tools.mcp.manager import register_mcp_servers
@@ -480,15 +501,26 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             configs = {s.name: _mcp_server_config(s) for s in mcp_servers}
 
             def _register_pinned() -> None:
-                # new_session/load_session run outside the per-turn cwd pin; the session's logical cwd is
-                # the default stdio child cwd (tools/mcp/transport.py::_run_stdio), so pin it here.
-                set_session_cwd(state.cwd)
+                # new_session/load_session run outside the per-turn cwd pin; pin the session's
+                # logical cwd here so the MCP subprocess cwd matches the agent (tools/mcp/transport.py::_run_stdio).
+                set_session_cwd(cwd)
                 register_mcp_servers(configs)
 
-            await asyncio.to_thread(_register_pinned)  # to_thread already runs in a copied context
+            await asyncio.to_thread(_register_pinned)
+            return True
         except Exception:
-            logger.warning("Session %s: failed to register ACP MCP servers", state.session_id, exc_info=True)
-            return
+            logger.warning("Failed to register ACP MCP servers (cwd=%s)", cwd, exc_info=True)
+            return False
+
+    async def _register_session_mcp_servers(
+        self, state: SessionState, mcp_servers: list[McpServerStdio | McpServerHttp | McpServerSse] | None,
+    ) -> None:
+        """Register ACP-provided MCP servers and refresh the agent tool surface."""
+        if await self._connect_session_mcp_servers(state.cwd, mcp_servers):
+            self._refresh_session_mcp_tools(state, mcp_servers)
+
+    def _refresh_session_mcp_tools(self, state: SessionState, mcp_servers: list) -> None:
+        """Publish host tools only after both agent construction and discovery finish."""
         try:
             from tools.schemas import get_tool_definitions
             from agent.memory_manager_tools import inject_memory_provider_tools
@@ -671,8 +703,25 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
     async def new_session(self, cwd: str, mcp_servers: list | None = None, **kwargs: Any) -> NewSessionResponse:
         # Agent construction (config, memory-provider import, SessionDB) is slow and fully
         # blocking; inline it froze the loop serving every JSON-RPC request (#58083).
-        state = await asyncio.to_thread(self.session_manager.create_session, cwd=cwd)
-        await self._attach_session_mcp(state, mcp_servers, "New session %s (cwd=%s)", state.session_id, cwd)
+        if mcp_servers:
+            # Host bridge startup and the agent build are independent. Keep both
+            # off the event loop and await both before publishing the session.
+            state, connected = await asyncio.gather(
+                asyncio.to_thread(self.session_manager.create_session, cwd=cwd),
+                self._connect_session_mcp_servers(_translate_acp_cwd(cwd), mcp_servers),
+                return_exceptions=True,
+            )
+            if isinstance(state, BaseException):
+                raise state
+            if isinstance(connected, BaseException):
+                raise connected
+            if connected:
+                self._refresh_session_mcp_tools(state, mcp_servers)
+            self._schedule_mcp_late_refresh(state)
+            logger.info("New session %s (cwd=%s)", state.session_id, cwd)
+        else:
+            state = await asyncio.to_thread(self.session_manager.create_session, cwd=cwd)
+            await self._attach_session_mcp(state, mcp_servers, "New session %s (cwd=%s)", state.session_id, cwd)
         return NewSessionResponse(session_id=state.session_id, **await self._session_response_fields(state))
 
     async def load_session(

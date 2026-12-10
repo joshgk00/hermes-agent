@@ -122,6 +122,13 @@ class _OpenAIProxy:
     __slots__ = ()
 
     def __call__(self, *args, **kwargs):
+        # A keyless endpoint sentinel is not a credential to put on the wire.
+        if kwargs.get("api_key") == "no-key-required":
+            from openai import omit
+            headers = dict(kwargs.get("default_headers") or {})
+            if not any(k.lower() == "authorization" for k in headers):
+                headers["Authorization"] = omit
+            kwargs["default_headers"] = headers
         return _load_openai_cls()(*args, **kwargs)
 
     def __instancecheck__(self, obj):
