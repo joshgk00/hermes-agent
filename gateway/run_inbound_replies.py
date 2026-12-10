@@ -54,7 +54,7 @@ class GatewayRepliesMixin:
                 or post.get("message") != event.text):
             return ""  # a plugin rewrite cannot turn a card into an approval
         from plugins.platforms.mattermost.choice_cards import choice_value, recovery_text, store_for_home
-        from tools import clarify_gateway as clarify_mod
+        from approval import clarify_gateway as clarify_mod
 
         store = store_for_home(self._resolve_profile_home_for_source(source))  # type: ignore[attr-defined]
         card = store.get_by_message_id(post_id)

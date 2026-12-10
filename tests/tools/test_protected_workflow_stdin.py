@@ -17,7 +17,7 @@ from hermes_cli import kanban_db_connect as kc
 from tools import terminal_tool as tt
 from tools.registry import registry
 from terminal_backends.local import LocalEnvironment
-from tools import interrupt
+from tools import context as interrupt
 
 
 @pytest.fixture
