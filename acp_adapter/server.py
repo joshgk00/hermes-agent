@@ -404,7 +404,20 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         if keep_endpoint and current_norm and target_norm == current_norm:
             from hermes_cli.runtime_provider import is_foreign_provider_endpoint
             current_base_url = getattr(state.agent, "base_url", None)
-            if not is_foreign_provider_endpoint(target_provider, current_base_url):
+            pin = not is_foreign_provider_endpoint(target_provider, current_base_url)
+            if pin and target_norm.startswith("custom:"):
+                # Same-named custom route pins its base_url only while it matches that entry's
+                # configured endpoint; a stale/codex URL re-resolves from config instead.
+                _name = target_norm.split(":", 1)[1]
+                _url = str(current_base_url or "").strip().rstrip("/").lower()
+                try:
+                    _entries = [e for e in get_compatible_custom_providers(cfg)
+                                if str(e.get("name", "")).strip().lower() == _name]
+                except Exception:
+                    _entries = []
+                if _entries:
+                    pin = any(str(e.get("base_url", "")).strip().rstrip("/").lower() == _url for e in _entries)
+            if pin:
                 endpoint = {
                     "base_url": current_base_url, "api_mode": getattr(state.agent, "api_mode", None)
                 }

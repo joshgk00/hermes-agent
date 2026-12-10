@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -13,7 +12,13 @@ import hermes_yaml as yaml
 from acp_adapter.server import HermesACPAgent
 from acp_adapter.session import SessionManager
 from hermes_cli.model_switch import ModelSwitchResult
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_session, seed_usage
+
+
+def _store(tmp_path):
+    return open_persistence(profile_scope(home=tmp_path))
 
 
 def _write_maple_config(tmp_path, *, default_provider="openai-codex", default_model="gpt-6.1-terra"):
@@ -46,7 +51,7 @@ def _write_maple_config(tmp_path, *, default_provider="openai-codex", default_mo
 def test_persist_writes_durable_named_custom_provider_identity(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _write_maple_config(tmp_path)
-    db = SessionDB(tmp_path / "state.db")
+    db = _store(tmp_path)
 
     agent_with_req = SimpleNamespace(
         model="deepseek-v4-1-flash",
@@ -59,7 +64,7 @@ def test_persist_writes_durable_named_custom_provider_identity(tmp_path, monkeyp
     s1 = sm1.create_session(cwd="/work")
     s1.history.append({"role": "user", "content": "hi"})
     sm1.save_session(s1.session_id)
-    mc1 = json.loads(db.get_session(s1.session_id)["model_config"])
+    mc1 = json.loads(session_row(db, s1.session_id)["model_config"])
     assert mc1["provider"] == "custom:maple"
 
     agent_without_req = SimpleNamespace(
@@ -72,8 +77,9 @@ def test_persist_writes_durable_named_custom_provider_identity(tmp_path, monkeyp
     s2 = sm2.create_session(cwd="/work")
     s2.history.append({"role": "user", "content": "hi"})
     sm2.save_session(s2.session_id)
-    mc2 = json.loads(db.get_session(s2.session_id)["model_config"])
+    mc2 = json.loads(session_row(db, s2.session_id)["model_config"])
     assert mc2["provider"] == "custom:maple"
+    db.close()
 
 
 def test_restore_heals_poisoned_bare_custom_and_codex_base_url(tmp_path, monkeypatch):
@@ -93,26 +99,18 @@ def test_restore_heals_poisoned_bare_custom_and_codex_base_url(tmp_path, monkeyp
     monkeypatch.setattr("acp_adapter.session._register_task_cwd", lambda *_a: None)
     monkeypatch.setattr("hermes_cli.mcp_startup.ensure_mcp_discovery_before_agent_build", lambda **_kw: None)
 
-    db_path = tmp_path / "state.db"
-    db = SessionDB(db_path)
-    db.create_session(
-        session_id="poisoned-maple",
-        source="acp",
-        model="deepseek-v4-1-flash",
-        model_config={
-            "cwd": str(tmp_path),
-            "provider": "custom",
-            "base_url": "https://chatgpt.com/backend-api/codex/",
-            "api_mode": "chat_completions",
-        },
-        cwd=str(tmp_path),
-    )
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "UPDATE sessions SET billing_provider=?, billing_base_url=? WHERE id=?",
-            ("custom", "http://192.168.1.87:8080/v1", "poisoned-maple"),
-        )
-        conn.commit()
+    db = _store(tmp_path)
+    seed_session(db, "poisoned-maple", "acp", model="deepseek-v4-1-flash",
+                 model_config={
+                     "cwd": str(tmp_path),
+                     "provider": "custom",
+                     "base_url": "https://chatgpt.com/backend-api/codex/",
+                     "api_mode": "chat_completions",
+                 },
+                 cwd=str(tmp_path))
+    seed_usage(db, "poisoned-maple", model="deepseek-v4-1-flash",
+               billing_provider="custom", billing_base_url="http://192.168.1.87:8080/v1",
+               input_tokens=1)
 
     restored = SessionManager(db=db).get_session("poisoned-maple")
     assert restored is not None
